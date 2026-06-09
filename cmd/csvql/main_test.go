@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testVersion = "0.1.0"
@@ -30,8 +31,18 @@ func TestMain(m *testing.M) {
 }
 
 func runCLITest(t *testing.T, args []string, input string) (string, string, error) {
+	return runCLITestInDir(t, "", args, input)
+}
+
+func runCLITestInDir(t *testing.T, dir string, args []string, input string) (string, string, error) {
 	t.Helper()
 	cmd := exec.Command(cliBinary, args...)
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	if input != "" {
 		cmd.Stdin = strings.NewReader(input)
 	}
@@ -40,6 +51,13 @@ func runCLITest(t *testing.T, args []string, input string) (string, string, erro
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
+}
+
+type testQueryHistoryEntry struct {
+	Timestamp string   `json:"timestamp"`
+	SQL       string   `json:"sql"`
+	Format    string   `json:"format"`
+	Tables    []string `json:"tables"`
 }
 
 func TestCLIFileQuery(t *testing.T) {
@@ -148,6 +166,222 @@ func TestCLIFlagVersion(t *testing.T) {
 	}
 	if strings.TrimSpace(output) != "csvql "+testVersion {
 		t.Fatalf("unexpected --version output: %q", output)
+	}
+}
+
+func TestCLIStoredQueryLifecycle(t *testing.T) {
+	tempDir := t.TempDir()
+	usersPath := writeTempCSV(t, tempDir, "users.csv", `id,name,age
+1,Alice,34
+2,Bob,28
+3,Carol,42
+`)
+
+	output, stderr, err := runCLITestInDir(t, tempDir, []string{"list"}, "")
+	if err != nil {
+		t.Fatalf("list command should succeed with no file: %v", err)
+	}
+	if strings.TrimSpace(output) != "no saved queries" {
+		t.Fatalf("unexpected list output when empty: output=%q stderr=%q", output, stderr)
+	}
+
+	_, _, err = runCLITestInDir(t, tempDir, []string{
+		"save",
+		"users-by-age",
+		"SELECT name FROM users WHERE age > 30 ORDER BY name",
+	}, "")
+	if err != nil {
+		t.Fatalf("save command failed: %v", err)
+	}
+	_, _, err = runCLITestInDir(t, tempDir, []string{
+		"save",
+		"all-users",
+		"SELECT name FROM users ORDER BY name",
+	}, "")
+	if err != nil {
+		t.Fatalf("save command failed: %v", err)
+	}
+
+	output, _, err = runCLITestInDir(t, tempDir, []string{"list"}, "")
+	if err != nil {
+		t.Fatalf("list command failed: %v", err)
+	}
+	names := strings.Split(strings.TrimSpace(output), "\n")
+	if len(names) != 2 || names[0] != "all-users" || names[1] != "users-by-age" {
+		t.Fatalf("expected deterministic sorted list, got %q", names)
+	}
+
+	output, _, err = runCLITestInDir(t, tempDir, []string{"show", "users-by-age"}, "")
+	if err != nil {
+		t.Fatalf("show command failed: %v", err)
+	}
+	expectedSavedSQL := "SELECT name FROM users WHERE age > 30 ORDER BY name"
+	if strings.TrimSpace(output) != expectedSavedSQL {
+		t.Fatalf("unexpected show output: %q", output)
+	}
+
+	output, _, err = runCLITestInDir(t, tempDir, []string{
+		"run",
+		"users-by-age",
+		"--file", usersPath,
+		"--format", "json",
+	}, "")
+	if err != nil {
+		t.Fatalf("run command failed: %v", err)
+	}
+	rows, err := parseJSONRows(output)
+	if err != nil {
+		t.Fatalf("decode json output: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(rows))
+	}
+	if rows[0]["name"] != "Alice" || rows[1]["name"] != "Carol" {
+		t.Fatalf("unexpected rows: %#v", rows)
+	}
+
+	_, stderr, err = runCLITestInDir(t, tempDir, []string{"show", "missing"}, "")
+	if err == nil {
+		t.Fatal("expected failure for missing saved query")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "does not exist") {
+		t.Fatalf("expected missing query error, got: %s", stderr)
+	}
+}
+
+func TestCLIInvalidSavedQueryFile(t *testing.T) {
+	tempDir := t.TempDir()
+	invalidPath := filepath.Join(tempDir, ".csvql")
+	if err := os.WriteFile(invalidPath, []byte(`{ this is not json`), 0o644); err != nil {
+		t.Fatalf("create invalid .csvql file: %v", err)
+	}
+
+	_, stderr, err := runCLITestInDir(t, tempDir, []string{"list"}, "")
+	if err == nil {
+		t.Fatal("expected invalid .csvql to fail")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "invalid .csvql") {
+		t.Fatalf("expected invalid .csvql error, got: %s", stderr)
+	}
+}
+
+func TestCLIHistoryFile(t *testing.T) {
+	tempDir := t.TempDir()
+	usersPath := writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+2,Bob
+3,Carol
+`)
+	query := "SELECT count(*) AS count FROM users"
+
+	_, _, err := runCLITestInDir(t, tempDir, []string{
+		"--file", usersPath,
+		"--format", "json",
+		query,
+	}, "")
+	if err != nil {
+		t.Fatalf("query should succeed: %v", err)
+	}
+
+	historyFilePath := filepath.Join(tempDir, ".csvql_history")
+	before, err := os.ReadFile(historyFilePath)
+	if err != nil {
+		t.Fatalf("read history file: %v", err)
+	}
+
+	if _, _, err := runCLITestInDir(t, tempDir, []string{
+		"--no-history",
+		"--file", usersPath,
+		"--format", "json",
+		"SELECT name FROM users WHERE name = 'Alice'",
+	}, ""); err != nil {
+		t.Fatalf("query with --no-history should succeed: %v", err)
+	}
+
+	afterNoHistory, err := os.ReadFile(historyFilePath)
+	if err != nil {
+		t.Fatalf("read history file: %v", err)
+	}
+	if len(before) != len(afterNoHistory) {
+		t.Fatalf("expected no-history query to not append history")
+	}
+
+	_, _, err = runCLITestInDir(t, tempDir, []string{
+		"save",
+		"all-users",
+		query,
+	}, "")
+	if err != nil {
+		t.Fatalf("save command failed: %v", err)
+	}
+	_, _, err = runCLITestInDir(t, tempDir, []string{
+		"run",
+		"all-users",
+		"--file", usersPath,
+		"--format", "json",
+	}, "")
+	if err != nil {
+		t.Fatalf("saved query run should not write history: %v", err)
+	}
+
+	afterRun, err := os.ReadFile(historyFilePath)
+	if err != nil {
+		t.Fatalf("read history file: %v", err)
+	}
+	if len(before) != len(afterRun) {
+		t.Fatalf("expected saved query run to not append history")
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(afterRun)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 history entry, got %d", len(lines))
+	}
+
+	var entry testQueryHistoryEntry
+	if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+		t.Fatalf("decode history entry: %v", err)
+	}
+	if entry.SQL != query {
+		t.Fatalf("unexpected history SQL: %q", entry.SQL)
+	}
+	if entry.Format != "json" {
+		t.Fatalf("unexpected history format: %q", entry.Format)
+	}
+	if len(entry.Tables) != 1 || entry.Tables[0] != "users" {
+		t.Fatalf("unexpected history tables: %#v", entry.Tables)
+	}
+	if _, err := time.Parse(time.RFC3339, entry.Timestamp); err != nil {
+		t.Fatalf("expected RFC3339 timestamp, got %q", entry.Timestamp)
+	}
+}
+
+func TestCLIRunsWithoutWritingHistoryInRepoRoot(t *testing.T) {
+	tempDir := t.TempDir()
+	usersPath := writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+2,Bob
+3,Carol
+`)
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("get working directory: %v", err)
+	}
+	repoHistory := filepath.Join(repoRoot, ".csvql_history")
+	_ = os.Remove(repoHistory)
+
+	_, _, err = runCLITest(t, []string{
+		"--file", usersPath,
+		"--format", "json",
+		"SELECT count(*) AS count FROM users",
+	}, "")
+	if err != nil {
+		t.Fatalf("query should succeed: %v", err)
+	}
+
+	if _, err := os.Stat(repoHistory); err == nil {
+		t.Fatalf("expected no repo-root %s", filepath.Base(repoHistory))
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("check repo-root history file: %v", err)
 	}
 }
 

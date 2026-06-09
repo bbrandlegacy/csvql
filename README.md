@@ -23,8 +23,12 @@ Current release tag: **not yet published**
 ## Usage
 
 ```bash
-csvql [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] "SQL_QUERY"
+csvql [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--no-history] "SQL_QUERY"
 csvql schema [--file path | --file table=path] [--table name]... [--sample N] [--format table|json]
+csvql save NAME "SQL_QUERY"
+csvql list
+csvql show NAME
+csvql run NAME [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown]
 ```
 
 `csvql` supports:
@@ -73,6 +77,19 @@ The table name is normalized to SQL-safe lowercase identifiers.
   ```bash
   cat users.csv | csvql --file orders.csv --table o --format json "SELECT stdin.name, o.total FROM stdin JOIN o ON stdin.id = o.user_id"
   ```
+- Saved queries and history:
+  ```bash
+  csvql save active-users "SELECT name FROM users WHERE active = 1"
+  csvql list
+  csvql show active-users
+  csvql run active-users --file users=users.csv --format json
+  csvql --no-history --file users.csv "SELECT count(*) FROM users"
+  ```
+- Local artifacts:
+  - `.csvql` stores named queries as JSON in the current working directory.
+  - `.csvql_history` appends successful ad-hoc query metadata as JSONL (`timestamp`, `sql`, `format`, `tables`).
+  - No row values or sample data are written to `.csvql_history`.
+
 - Output format examples:
   ```bash
   csvql --format json --file data.csv "SELECT * FROM data ORDER BY created_at DESC"
@@ -164,6 +181,7 @@ From the repo root:
 ## Limitations
 
 - No TUI, watch mode, AI workflows, cloud integrations, or package publishing.
+- Saved queries and local history are persisted only as local `.csvql` and `.csvql_history` files in the current directory.
 - Scope is v0.1 query execution, schema preview, and output formatting.
 - Error messages are concise; stdin-only mode with no data prints a usage-oriented error.
 

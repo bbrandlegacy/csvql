@@ -9,14 +9,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/bbrandlegacy/csvql/internal/engine"
 	"github.com/bbrandlegacy/csvql/internal/input"
 	"github.com/bbrandlegacy/csvql/internal/output"
 )
 
-const version = "0.1.0"
+const (
+	version          = "0.1.0"
+	savedQueriesFile = ".csvql"
+	historyFile      = ".csvql_history"
+)
 
 func main() {
 	if err := execute(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -37,12 +43,31 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	format := flagSet.String("format", "table", "Output format: table|csv|json|tsv|markdown")
 	sampleLimit := flagSet.Int("sample", 5, "Number of sample rows for schema output; 0 suppresses samples")
 	showVersion := flagSet.Bool("version", false, "Print version and exit")
+	noHistory := flagSet.Bool("no-history", false, "Disable writing query history for ad-hoc query execution")
 
 	parseArgs := args
-	query := ""
+	commandArg := ""
+	commandTail := []string{}
 	if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
-		query = parseArgs[0]
+		commandArg = parseArgs[0]
 		parseArgs = parseArgs[1:]
+
+		switch strings.ToLower(strings.TrimSpace(commandArg)) {
+		case "save":
+			if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
+				commandTail = append(commandTail, parseArgs[0])
+				parseArgs = parseArgs[1:]
+			}
+			if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
+				commandTail = append(commandTail, parseArgs[0])
+				parseArgs = parseArgs[1:]
+			}
+		case "show", "run":
+			if len(parseArgs) > 0 && !strings.HasPrefix(parseArgs[0], "-") {
+				commandTail = append(commandTail, parseArgs[0])
+				parseArgs = parseArgs[1:]
+			}
+		}
 	}
 
 	if err := flagSet.Parse(parseArgs); err != nil {
@@ -54,112 +79,49 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return nil
 	}
 
-	args = flagSet.Args()
-	if strings.EqualFold(strings.TrimSpace(query), "version") && len(args) == 0 {
-		fmt.Fprintf(stdout, "csvql %s\n", version)
-		return nil
-	}
+	flagArgs := append(commandTail, flagSet.Args()...)
 
-	if len(args) == 1 && query == "" && strings.EqualFold(strings.TrimSpace(args[0]), "version") {
-		fmt.Fprintf(stdout, "csvql %s\n", version)
-		return nil
-	}
-
-	if query == "" {
-		if len(args) == 0 {
+	if len(commandArg) == 0 {
+		if len(flagArgs) == 0 {
 			return fmt.Errorf("missing SQL query\n\n%s", usage())
 		}
-		if len(args) > 1 {
+		if len(flagArgs) > 1 {
 			return fmt.Errorf("too many positional arguments\n\n%s", usage())
 		}
-		query = args[0]
-	} else if len(args) > 0 {
+		commandArg = flagArgs[0]
+		flagArgs = nil
+	}
+
+	command := strings.ToLower(strings.TrimSpace(commandArg))
+
+	if *showVersion {
+		fmt.Fprintf(stdout, "csvql %s\n", version)
+		return nil
+	}
+
+	if command == "version" && len(flagArgs) == 0 {
+		fmt.Fprintf(stdout, "csvql %s\n", version)
+		return nil
+	}
+
+	if command == "version" && len(flagArgs) > 0 {
 		return fmt.Errorf("too many positional arguments\n\n%s", usage())
 	}
 
-	isSchemaCommand := strings.EqualFold(strings.TrimSpace(query), "schema")
-
-	if query == "" {
-		return fmt.Errorf("missing SQL query\n\n%s", usage())
-	}
-
-	if isSchemaCommand {
+	switch command {
+	case "schema":
+		if len(flagArgs) != 0 {
+			return fmt.Errorf("too many positional arguments\n\n%s", usage())
+		}
 		if *sampleLimit < 0 {
 			return fmt.Errorf("sample must be >= 0")
 		}
-	}
 
-	fileSpecs, remainingTables, err := resolveFileTableNames(filePaths, tableNames)
-	if err != nil {
-		return err
-	}
-
-	sources := make([]registeredSource, 0, len(fileSpecs))
-	for _, spec := range fileSpecs {
-		data, err := os.ReadFile(spec.Path)
+		sources, tables, err := resolveSources(filePaths, tableNames, stdin)
 		if err != nil {
-			return fmt.Errorf("cannot read --file %q: %w", spec.Path, err)
+			return err
 		}
-		if len(data) == 0 {
-			return fmt.Errorf("--file %q is empty", spec.Path)
-		}
-		sources = append(sources, registeredSource{
-			Name:  spec.Table,
-			Data:  data,
-			Label: spec.Path,
-		})
-	}
-
-	stdinData, hasStdin, err := readStdin(stdin)
-	if err != nil {
-		return fmt.Errorf("failed to read stdin: %w", err)
-	}
-
-	if !hasStdin && len(sources) == 0 {
-		if isTTY(stdin) {
-			return fmt.Errorf("no input source: provide --file or pipe delimited data to stdin\n\n%s", usage())
-		}
-		return fmt.Errorf("no input found on stdin")
-	}
-
-	if hasStdin {
-		stdinTable := "stdin"
-		if len(remainingTables) > 0 {
-			stdinTable = input.NormalizeIdentifier(strings.TrimSpace(remainingTables[0]))
-			if stdinTable == "" {
-				stdinTable = "stdin"
-			}
-			remainingTables = remainingTables[1:]
-		}
-		sources = append(sources, registeredSource{
-			Name:  stdinTable,
-			Data:  stdinData,
-			Label: "stdin",
-		})
-	}
-
-	if len(remainingTables) > 0 {
-		return fmt.Errorf("too many --table values: %d", len(remainingTables))
-	}
-
-	if err := validateUniqueTableNames(sources); err != nil {
-		return err
-	}
-
-	parsedTables := make([]*input.Table, 0, len(sources))
-	for _, source := range sources {
-		table, err := input.ParseReader(bytes.NewReader(source.Data), input.ParseOptions{
-			Name:      source.Name,
-			Delimiter: 0,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to parse %s: %w", source.Label, err)
-		}
-		parsedTables = append(parsedTables, table)
-	}
-
-	if isSchemaCommand {
-		summaries, err := buildSchemaSummaries(sources, parsedTables, *sampleLimit)
+		summaries, err := buildSchemaSummaries(sources, tables, *sampleLimit)
 		if err != nil {
 			return err
 		}
@@ -167,6 +129,48 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return err
 		}
 		return nil
+	case "save":
+		if len(flagArgs) != 2 {
+			return fmt.Errorf("invalid save syntax: csvql save NAME SQL\n\n%s", usage())
+		}
+		return saveNamedQuery(flagArgs[0], flagArgs[1], savedQueriesFile)
+	case "list":
+		if len(flagArgs) != 0 {
+			return fmt.Errorf("invalid list syntax: csvql list\n\n%s", usage())
+		}
+		return listNamedQueries(stdout)
+	case "show":
+		if len(flagArgs) != 1 {
+			return fmt.Errorf("invalid show syntax: csvql show NAME\n\n%s", usage())
+		}
+		return showNamedQuery(stdout, flagArgs[0], savedQueriesFile)
+	case "run":
+		if len(flagArgs) != 1 {
+			return fmt.Errorf("invalid run syntax: csvql run NAME [query flags]\n\n%s", usage())
+		}
+		query, err := resolveSavedQuery(flagArgs[0], savedQueriesFile)
+		if err != nil {
+			return err
+		}
+		return runQuery(ctx, query, filePaths, tableNames, stdin, stdout, *format, false)
+	}
+
+	if len(flagArgs) != 0 {
+		return fmt.Errorf("too many positional arguments\n\n%s", usage())
+	}
+
+	if command == "" {
+		return fmt.Errorf("missing SQL query\n\n%s", usage())
+	}
+
+	recordHistory := !*noHistory
+	return runQuery(ctx, commandArg, filePaths, tableNames, stdin, stdout, *format, recordHistory)
+}
+
+func runQuery(ctx context.Context, query string, filePaths repeatedValue, tableNames repeatedValue, stdin io.Reader, stdout io.Writer, format string, recordHistory bool) error {
+	sources, parsedTables, err := resolveSources(filePaths, tableNames, stdin)
+	if err != nil {
+		return err
 	}
 
 	eng, err := engine.NewInMemoryEngine()
@@ -186,8 +190,254 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return fmt.Errorf("query execution failed: %w", err)
 	}
 
-	if err := output.Render(result, strings.ToLower(*format), stdout); err != nil {
+	if err := output.Render(result, strings.ToLower(format), stdout); err != nil {
 		return fmt.Errorf("failed to render output: %w", err)
+	}
+
+	if recordHistory {
+		if err := appendQueryHistory(query, format, sources); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func resolveSources(filePaths repeatedValue, tableNames repeatedValue, stdin io.Reader) ([]registeredSource, []*input.Table, error) {
+	fileSpecs, remainingTables, err := resolveFileTableNames(filePaths, tableNames)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	sources := make([]registeredSource, 0, len(fileSpecs))
+	for _, spec := range fileSpecs {
+		data, err := os.ReadFile(spec.Path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read --file %q: %w", spec.Path, err)
+		}
+		if len(data) == 0 {
+			return nil, nil, fmt.Errorf("--file %q is empty", spec.Path)
+		}
+		sources = append(sources, registeredSource{
+			Name:  spec.Table,
+			Data:  data,
+			Label: spec.Path,
+		})
+	}
+
+	stdinData, hasStdin, err := readStdin(stdin)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read stdin: %w", err)
+	}
+
+	if !hasStdin && len(sources) == 0 {
+		if isTTY(stdin) {
+			return nil, nil, fmt.Errorf("no input source: provide --file or pipe delimited data to stdin\n\n%s", usage())
+		}
+		return nil, nil, fmt.Errorf("no input found on stdin")
+	}
+
+	if hasStdin {
+		stdinTable := "stdin"
+		if len(remainingTables) > 0 {
+			stdinTable = input.NormalizeIdentifier(strings.TrimSpace(remainingTables[0]))
+			if stdinTable == "" {
+				stdinTable = "stdin"
+			}
+			remainingTables = remainingTables[1:]
+		}
+		sources = append(sources, registeredSource{
+			Name:  stdinTable,
+			Data:  stdinData,
+			Label: "stdin",
+		})
+	}
+
+	if len(remainingTables) > 0 {
+		return nil, nil, fmt.Errorf("too many --table values: %d", len(remainingTables))
+	}
+
+	if err := validateUniqueTableNames(sources); err != nil {
+		return nil, nil, err
+	}
+
+	parsedTables := make([]*input.Table, 0, len(sources))
+	for _, source := range sources {
+		table, err := input.ParseReader(bytes.NewReader(source.Data), input.ParseOptions{
+			Name:      source.Name,
+			Delimiter: 0,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to parse %s: %w", source.Label, err)
+		}
+		parsedTables = append(parsedTables, table)
+	}
+
+	return sources, parsedTables, nil
+}
+
+type savedQueryStore struct {
+	Version int               `json:"version"`
+	Queries map[string]string `json:"queries"`
+}
+
+type queryHistoryEntry struct {
+	Timestamp string   `json:"timestamp"`
+	SQL       string   `json:"sql"`
+	Format    string   `json:"format"`
+	Tables    []string `json:"tables"`
+}
+
+func loadSavedQueryStore(filePath string) (savedQueryStore, bool, error) {
+	store := savedQueryStore{Version: 1, Queries: map[string]string{}}
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return store, false, nil
+		}
+		return store, false, err
+	}
+
+	if err := json.Unmarshal(data, &store); err != nil {
+		return store, true, fmt.Errorf("invalid %s: %w", filePath, err)
+	}
+	if store.Queries == nil {
+		store.Queries = map[string]string{}
+	}
+	if store.Version == 0 {
+		store.Version = 1
+	}
+	return store, true, nil
+}
+
+func writeSavedQueryStore(filePath string, store savedQueryStore) error {
+	if store.Queries == nil {
+		store.Queries = map[string]string{}
+	}
+	store.Version = 1
+
+	tempDir := filepath.Dir(filePath)
+	if tempDir == "." {
+		tempDir = "."
+	}
+	file, err := os.CreateTemp(tempDir, ".csvql*.json")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file for %s: %w", filePath, err)
+	}
+	defer os.Remove(file.Name())
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close temp file: %w", err)
+	}
+
+	output, err := os.OpenFile(file.Name(), os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to open temp query store: %w", err)
+	}
+	defer output.Close()
+
+	enc := json.NewEncoder(output)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(store); err != nil {
+		return fmt.Errorf("failed to encode %s: %w", filePath, err)
+	}
+	if err := output.Sync(); err != nil {
+		return fmt.Errorf("failed to sync %s: %w", filePath, err)
+	}
+	if err := os.Rename(file.Name(), filePath); err != nil {
+		return fmt.Errorf("failed to write %s: %w", filePath, err)
+	}
+
+	return nil
+}
+
+func saveNamedQuery(name, sql, filePath string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("query name cannot be empty")
+	}
+
+	store, _, err := loadSavedQueryStore(filePath)
+	if err != nil {
+		return err
+	}
+	store.Queries[name] = sql
+	return writeSavedQueryStore(filePath, store)
+}
+
+func listNamedQueries(output io.Writer) error {
+	store, exists, err := loadSavedQueryStore(savedQueriesFile)
+	if err != nil {
+		return err
+	}
+	if !exists || len(store.Queries) == 0 {
+		fmt.Fprintln(output, "no saved queries")
+		return nil
+	}
+	names := make([]string, 0, len(store.Queries))
+	for name := range store.Queries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fmt.Fprintln(output, name)
+	}
+	return nil
+}
+
+func showNamedQuery(output io.Writer, name, filePath string) error {
+	store, _, err := loadSavedQueryStore(filePath)
+	if err != nil {
+		return err
+	}
+	sql, ok := store.Queries[name]
+	if !ok {
+		return fmt.Errorf("saved query %q does not exist", name)
+	}
+	fmt.Fprintln(output, sql)
+	return nil
+}
+
+func resolveSavedQuery(name, filePath string) (string, error) {
+	store, exists, err := loadSavedQueryStore(filePath)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", fmt.Errorf("no saved queries found; use csvql save NAME SQL")
+	}
+	sql, ok := store.Queries[name]
+	if !ok {
+		return "", fmt.Errorf("saved query %q does not exist", name)
+	}
+	return sql, nil
+}
+
+func appendQueryHistory(sql, format string, sources []registeredSource) error {
+	entries := queryHistoryEntry{
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		SQL:       sql,
+		Format:    strings.ToLower(format),
+		Tables:    make([]string, 0, len(sources)),
+	}
+	for _, source := range sources {
+		entries.Tables = append(entries.Tables, source.Name)
+	}
+
+	payload, err := json.Marshal(entries)
+	if err != nil {
+		return fmt.Errorf("failed to encode query history: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	f, err := os.OpenFile(historyFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("failed to open %s: %w", historyFile, err)
+	}
+	defer f.Close()
+
+	if _, err := f.Write(payload); err != nil {
+		return fmt.Errorf("failed to write %s: %w", historyFile, err)
 	}
 
 	return nil
@@ -452,7 +702,11 @@ func renderSchemaTable(summaries []schemaSummary, w io.Writer) error {
 
 func usage() string {
 	return strings.TrimSpace(`Usage:
-  csvql [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] "SQL_QUERY"
+  csvql [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--no-history] "SQL_QUERY"
+  csvql save NAME "SQL_QUERY"
+  csvql list
+  csvql show NAME
+  csvql run NAME [--file path] [--file table=path] [--table name]...
   csvql schema [--file path] [--file table=path] [--table name]...
 
 Examples:
