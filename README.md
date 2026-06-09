@@ -24,6 +24,7 @@ Current release tag: **not yet published**
 
 ```bash
 csvql [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] "SQL_QUERY"
+csvql schema [--file path | --file table=path] [--table name]... [--sample N] [--format table|json]
 ```
 
 `csvql` supports:
@@ -79,6 +80,59 @@ The table name is normalized to SQL-safe lowercase identifiers.
   csvql --format tsv --file data.tsv "SELECT * FROM data"
   csvql --format markdown --file data.csv "SELECT * FROM data"
   ```
+- Schema preview examples:
+  ```bash
+  csvql schema --file users.csv
+  csvql schema --file users.csv --sample 10
+  cat users.csv | csvql schema --format json
+  cat users.csv | csvql schema --sample 0
+  csvql schema --file users=users.csv --file orders=orders.csv --format json
+  ```
+- Human-readable schema output:
+  ```text
+  $ csvql schema --file users.csv
+  table: users
+  row_count: 3
+  delimiter: ,
+  columns:
+    - id: INTEGER
+    - name: TEXT
+    - city: TEXT
+  sample_rows:
+    - [1,"Alice","Boston"]
+    - [2,"Bob","Denver"]
+    - [3,"Carol","Boulder"]
+  ```
+- JSON schema output:
+  ```json
+  [
+    {
+      "table_name": "users",
+      "row_count": 5,
+      "delimiter": ",",
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER"
+        },
+        {
+          "name": "name",
+          "type": "TEXT"
+        },
+        {
+          "name": "city",
+          "type": "TEXT"
+        }
+      ],
+      "sample_rows": [
+        [1, "Alice", "Boston"],
+        [2, "Bob", "Denver"],
+        [3, "Carol", "Boulder"],
+        [4, "Dennis", "Chicago"]
+      ]
+    }
+  ]
+  ```
 - Version:
   ```bash
   csvql --version
@@ -87,7 +141,7 @@ The table name is normalized to SQL-safe lowercase identifiers.
 
 ## Supported formats
 
-- `table` (default): terminal aligned table output
+- `table` (default): terminal aligned table output (query mode) or schema summaries for `schema`
 - `csv`: CSV output
 - `tsv`: tab-separated output
 - `json`: JSON array
@@ -110,7 +164,7 @@ From the repo root:
 ## Limitations
 
 - No TUI, watch mode, AI workflows, cloud integrations, or package publishing.
-- Scope is v0.1 query execution and formatting only.
+- Scope is v0.1 query execution, schema preview, and output formatting.
 - Error messages are concise; stdin-only mode with no data prints a usage-oriented error.
 
 ## License

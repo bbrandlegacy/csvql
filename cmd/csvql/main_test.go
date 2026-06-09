@@ -151,6 +151,43 @@ func TestCLIFlagVersion(t *testing.T) {
 	}
 }
 
+func TestCLISchemaCommandSingleFile(t *testing.T) {
+	fixture := `id,name,score
+1,Alice,34
+2,Bob,28
+3,Carol,42
+`
+	tempDir := t.TempDir()
+	filePath := writeTempCSV(t, tempDir, "users.csv", fixture)
+
+	output, _, err := runCLITest(t, []string{"schema", "--file", filePath}, "")
+	if err != nil {
+		t.Fatalf("schema command failed: %v", err)
+	}
+
+	if !strings.Contains(output, "table: users") {
+		t.Fatalf("missing table name in output: %q", output)
+	}
+	if !strings.Contains(output, "row_count: 3") {
+		t.Fatalf("missing row_count in output: %q", output)
+	}
+	if !strings.Contains(output, "delimiter: ,") {
+		t.Fatalf("missing delimiter in output: %q", output)
+	}
+	if !strings.Contains(output, "columns:") {
+		t.Fatalf("missing columns in output: %q", output)
+	}
+	if !strings.Contains(output, `  - id: INTEGER`) {
+		t.Fatalf("missing inferred column type in output: %q", output)
+	}
+	if !strings.Contains(output, `  - [1,"Alice",34]`) {
+		t.Fatalf("missing sample row in output: %q", output)
+	}
+	if !strings.Contains(output, "sample_rows:") {
+		t.Fatalf("missing sample rows section in output: %q", output)
+	}
+}
+
 func TestCLIMultiFileJoinImplicitTables(t *testing.T) {
 	users := `id,name
 1,Alice
@@ -398,6 +435,164 @@ func TestCLIMultiFilePlusStdinJoin(t *testing.T) {
 	}
 }
 
+type testSchemaSummary struct {
+	TableName string `json:"table_name"`
+	RowCount  int    `json:"row_count"`
+	Delimiter string `json:"delimiter"`
+	Columns   []struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	} `json:"columns"`
+	SampleRows [][]any `json:"sample_rows"`
+}
+
+type rawSchemaSummary struct {
+	TableName  string          `json:"table_name"`
+	SampleRows json.RawMessage `json:"sample_rows"`
+}
+
+func TestCLISchemaCommandJSONAndMultiFileNaming(t *testing.T) {
+	users := `id,name
+1,Alice
+2,Bob
+`
+	orders := `user_id,total
+1,10
+2,25
+`
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", users)
+	ordersPath := writeTempCSV(t, tmp, "orders.csv", orders)
+
+	output, _, err := runCLITest(t, []string{"schema", "--format", "json", "--file", usersPath, "--table", "u", "--file", "orders=" + ordersPath}, "")
+	if err != nil {
+		t.Fatalf("schema command failed: %v", err)
+	}
+
+	summaries, err := parseSchemaSummaries(output)
+	if err != nil {
+		t.Fatalf("decode schema json: %v", err)
+	}
+	if len(summaries) != 2 {
+		t.Fatalf("expected 2 schemas, got %d", len(summaries))
+	}
+	if summaries[0].TableName != "u" || summaries[1].TableName != "orders" {
+		t.Fatalf("unexpected table names: %#v", summaries)
+	}
+	if summaries[0].RowCount != 2 || summaries[1].RowCount != 2 {
+		t.Fatalf("unexpected row counts: %#v", summaries)
+	}
+	if len(summaries[0].SampleRows) != 2 || len(summaries[1].SampleRows) != 2 {
+		t.Fatalf("expected default sample size 2 for both tables, got %#v", summaries)
+	}
+	if summaries[0].Columns[0].Type != "INTEGER" || summaries[0].Columns[1].Type != "TEXT" {
+		t.Fatalf("unexpected users columns: %#v", summaries[0].Columns)
+	}
+}
+
+func TestCLISchemaCommandStdinDefaultName(t *testing.T) {
+	output, _, err := runCLITest(t, []string{"schema", "--format", "json"}, "name\nAlice\nBob\n")
+	if err != nil {
+		t.Fatalf("schema command failed: %v", err)
+	}
+
+	summaries, err := parseSchemaSummaries(output)
+	if err != nil {
+		t.Fatalf("decode schema json: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("expected 1 schema, got %d", len(summaries))
+	}
+	if summaries[0].TableName != "stdin" {
+		t.Fatalf("expected stdin table name, got %q", summaries[0].TableName)
+	}
+	if summaries[0].RowCount != 2 {
+		t.Fatalf("unexpected row count: %d", summaries[0].RowCount)
+	}
+}
+
+func TestCLISchemaCommandSampleAndSuppressRows(t *testing.T) {
+	rows := []string{
+		"1",
+		"2",
+		"3",
+		"4",
+		"5",
+		"6",
+	}
+	var fixture strings.Builder
+	fixture.WriteString("id\n")
+	for _, row := range rows {
+		fixture.WriteString(row)
+		fixture.WriteString("\n")
+	}
+
+	tmp := t.TempDir()
+	path := writeTempCSV(t, tmp, "numbers.csv", fixture.String())
+
+	outputDefault, _, err := runCLITest(t, []string{"schema", "--format", "json", "--file", path}, "")
+	if err != nil {
+		t.Fatalf("schema command failed: %v", err)
+	}
+	defaultSummaries, err := parseSchemaSummaries(outputDefault)
+	if err != nil {
+		t.Fatalf("decode schema json: %v", err)
+	}
+	if defaultSummaries[0].RowCount != 6 {
+		t.Fatalf("expected row_count 6, got %d", defaultSummaries[0].RowCount)
+	}
+	if len(defaultSummaries[0].SampleRows) != 5 {
+		t.Fatalf("expected default sample 5, got %d", len(defaultSummaries[0].SampleRows))
+	}
+
+	outputThree, _, err := runCLITest(t, []string{"schema", "--format", "json", "--sample", "3", "--file", path}, "")
+	if err != nil {
+		t.Fatalf("schema command failed: %v", err)
+	}
+	samplesThree, err := parseSchemaSummaries(outputThree)
+	if err != nil {
+		t.Fatalf("decode schema json: %v", err)
+	}
+	if len(samplesThree[0].SampleRows) != 3 {
+		t.Fatalf("expected sample 3, got %d", len(samplesThree[0].SampleRows))
+	}
+
+	outputSuppressed, _, err := runCLITest(t, []string{"schema", "--format", "json", "--sample", "0", "--file", path}, "")
+	if err != nil {
+		t.Fatalf("schema command failed: %v", err)
+	}
+	samplesSuppressed, err := parseSchemaSummaries(outputSuppressed)
+	if err != nil {
+		t.Fatalf("decode schema json: %v", err)
+	}
+	if len(samplesSuppressed[0].SampleRows) != 0 {
+		t.Fatalf("expected no sample rows, got %d", len(samplesSuppressed[0].SampleRows))
+	}
+	samplesSuppressedRaw, err := parseSchemaSummariesRaw(outputSuppressed)
+	if err != nil {
+		t.Fatalf("decode schema json as raw: %v", err)
+	}
+	if got := strings.TrimSpace(string(samplesSuppressedRaw[0].SampleRows)); got != "[]" {
+		t.Fatalf("expected sample_rows to be [], got %q", got)
+	}
+}
+
+func TestCLISchemaCommandNegativeSampleError(t *testing.T) {
+	fixture := `id,name
+1,Alice
+`
+	tmp := t.TempDir()
+	path := writeTempCSV(t, tmp, "users.csv", fixture)
+
+	_, stderr, err := runCLITest(t, []string{"schema", "--sample", "-1", "--file", path}, "")
+	if err == nil {
+		t.Fatal("expected failure for negative sample value")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "sample must be >= 0") {
+		t.Fatalf("expected sample validation error, got: %s", stderr)
+	}
+}
+
 func writeTempCSV(t *testing.T, dir, name, contents string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -413,4 +608,20 @@ func parseJSONRows(output string) ([]map[string]any, error) {
 		return nil, err
 	}
 	return rows, nil
+}
+
+func parseSchemaSummaries(output string) ([]testSchemaSummary, error) {
+	var summaries []testSchemaSummary
+	if err := json.Unmarshal([]byte(output), &summaries); err != nil {
+		return nil, err
+	}
+	return summaries, nil
+}
+
+func parseSchemaSummariesRaw(output string) ([]rawSchemaSummary, error) {
+	var summaries []rawSchemaSummary
+	if err := json.Unmarshal([]byte(output), &summaries); err != nil {
+		return nil, err
+	}
+	return summaries, nil
 }

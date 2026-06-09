@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	flagSet.Var(&filePaths, "file", "Input CSV/TSV file path, optionally as table=path.csv")
 	flagSet.Var(&tableNames, "table", "Explicit SQL table name (paired with each --file in order)")
 	format := flagSet.String("format", "table", "Output format: table|csv|json|tsv|markdown")
+	sampleLimit := flagSet.Int("sample", 5, "Number of sample rows for schema output; 0 suppresses samples")
 	showVersion := flagSet.Bool("version", false, "Print version and exit")
 
 	parseArgs := args
@@ -75,8 +77,16 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return fmt.Errorf("too many positional arguments\n\n%s", usage())
 	}
 
+	isSchemaCommand := strings.EqualFold(strings.TrimSpace(query), "schema")
+
 	if query == "" {
 		return fmt.Errorf("missing SQL query\n\n%s", usage())
+	}
+
+	if isSchemaCommand {
+		if *sampleLimit < 0 {
+			return fmt.Errorf("sample must be >= 0")
+		}
 	}
 
 	fileSpecs, remainingTables, err := resolveFileTableNames(filePaths, tableNames)
@@ -146,6 +156,17 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return fmt.Errorf("failed to parse %s: %w", source.Label, err)
 		}
 		parsedTables = append(parsedTables, table)
+	}
+
+	if isSchemaCommand {
+		summaries, err := buildSchemaSummaries(sources, parsedTables, *sampleLimit)
+		if err != nil {
+			return err
+		}
+		if err := renderSchemaOutput(summaries, strings.ToLower(*format), stdout); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	eng, err := engine.NewInMemoryEngine()
@@ -330,9 +351,109 @@ func isTTY(in io.Reader) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
+type schemaColumn struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type schemaSummary struct {
+	TableName  string         `json:"table_name"`
+	RowCount   int            `json:"row_count"`
+	Delimiter  string         `json:"delimiter"`
+	Columns    []schemaColumn `json:"columns"`
+	SampleRows [][]any        `json:"sample_rows"`
+}
+
+func buildSchemaSummaries(sources []registeredSource, tables []*input.Table, sampleLimit int) ([]schemaSummary, error) {
+	if sampleLimit < 0 {
+		return nil, fmt.Errorf("sample must be >= 0")
+	}
+
+	summaries := make([]schemaSummary, 0, len(tables))
+	for i, table := range tables {
+		delimiter := ","
+		if i < len(sources) {
+			delimiter = string(input.DetectDelimiter(sources[i].Data))
+		}
+
+		summary := schemaSummary{
+			TableName:  table.Name,
+			RowCount:   len(table.Rows),
+			Delimiter:  delimiter,
+			SampleRows: make([][]any, 0),
+		}
+		summary.Columns = make([]schemaColumn, len(table.Columns))
+		for idx, column := range table.Columns {
+			summary.Columns[idx] = schemaColumn{
+				Name: column.Name,
+				Type: string(column.Type),
+			}
+		}
+
+		rowCount := len(table.Rows)
+		limit := sampleLimit
+		if sampleLimit == 0 {
+			limit = 0
+		} else if limit > rowCount {
+			limit = rowCount
+		}
+		for idx := 0; idx < limit; idx++ {
+			summary.SampleRows = append(summary.SampleRows, table.Rows[idx])
+		}
+
+		summaries = append(summaries, summary)
+	}
+	return summaries, nil
+}
+
+func renderSchemaOutput(summaries []schemaSummary, format string, w io.Writer) error {
+	switch format {
+	case "table", "":
+		return renderSchemaTable(summaries, w)
+	case "json":
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(summaries)
+	default:
+		return fmt.Errorf("unsupported schema output format: %q", format)
+	}
+}
+
+func renderSchemaTable(summaries []schemaSummary, w io.Writer) error {
+	if len(summaries) == 0 {
+		fmt.Fprintln(w, "no schemas")
+		return nil
+	}
+	for tableIndex, summary := range summaries {
+		if tableIndex > 0 {
+			fmt.Fprintln(w)
+		}
+		fmt.Fprintf(w, "table: %s\n", summary.TableName)
+		fmt.Fprintf(w, "row_count: %d\n", summary.RowCount)
+		fmt.Fprintf(w, "delimiter: %s\n", summary.Delimiter)
+		fmt.Fprintln(w, "columns:")
+		for _, column := range summary.Columns {
+			fmt.Fprintf(w, "  - %s: %s\n", column.Name, column.Type)
+		}
+		fmt.Fprintln(w, "sample_rows:")
+		for _, sample := range summary.SampleRows {
+			rowJSON, err := json.Marshal(sample)
+			if err != nil {
+				return fmt.Errorf("failed to encode sample row: %w", err)
+			}
+			fmt.Fprintf(w, "  - %s\n", string(rowJSON))
+		}
+		if len(summary.SampleRows) == 0 {
+			fmt.Fprintln(w, "  - <none>")
+		}
+	}
+	return nil
+}
+
 func usage() string {
 	return strings.TrimSpace(`Usage:
   csvql [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] "SQL_QUERY"
+  csvql schema [--file path] [--file table=path] [--table name]...
 
 Examples:
   csvql --file users.csv --file orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
@@ -341,5 +462,8 @@ Examples:
   cat users.csv | csvql "SELECT count(*) FROM stdin"
   csvql "SELECT * FROM data WHERE age > 30" --file data.csv
   csvql --version
+  csvql schema --file users.csv
+  csvql schema --file users.csv --sample 3
+  cat users.csv | csvql schema --format json
 `)
 }
