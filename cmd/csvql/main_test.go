@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,10 +37,18 @@ func TestMain(m *testing.M) {
 }
 
 func runCLITest(t *testing.T, args []string, input string) (string, string, error) {
-	return runCLITestInDir(t, "", args, input)
+	return runCLITestInDirWithEnv(t, "", args, input, nil)
 }
 
 func runCLITestInDir(t *testing.T, dir string, args []string, input string) (string, string, error) {
+	return runCLITestInDirWithEnv(t, dir, args, input, nil)
+}
+
+func runCLITestWithEnv(t *testing.T, args []string, input string, env map[string]string) (string, string, error) {
+	return runCLITestInDirWithEnv(t, "", args, input, env)
+}
+
+func runCLITestInDirWithEnv(t *testing.T, dir string, args []string, input string, env map[string]string) (string, string, error) {
 	t.Helper()
 	cmd := exec.Command(cliBinary, args...)
 	if dir == "" {
@@ -53,8 +63,37 @@ func runCLITestInDir(t *testing.T, dir string, args []string, input string) (str
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	if len(env) > 0 {
+		cmd.Env = mergeEnv(env)
+	}
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
+}
+
+func mergeEnv(overrides map[string]string) []string {
+	base := os.Environ()
+	if len(overrides) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, raw := range base {
+		sep := strings.IndexByte(raw, '=')
+		if sep < 0 {
+			out = append(out, raw)
+			continue
+		}
+		key := raw[:sep]
+		if val, ok := overrides[key]; ok {
+			out = append(out, key+"="+val)
+			delete(overrides, key)
+			continue
+		}
+		out = append(out, raw)
+	}
+	for key, val := range overrides {
+		out = append(out, key+"="+val)
+	}
+	return out
 }
 
 type synchronizedBuffer struct {
@@ -85,6 +124,267 @@ type testQueryHistoryEntry struct {
 	SQL       string   `json:"sql"`
 	Format    string   `json:"format"`
 	Tables    []string `json:"tables"`
+}
+
+func TestCLIAskMissingQuestion(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+
+	_, stderr, err := runCLITestInDirWithEnv(t, tmp, []string{"ask", "--file", usersPath}, "", nil)
+	if err == nil {
+		t.Fatal("expected failure when --question is missing")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "ask requires --question") {
+		t.Fatalf("expected missing-question error, got: %s", stderr)
+	}
+}
+
+func TestCLIAskMissingFile(t *testing.T) {
+	_, stderr, err := runCLITestInDirWithEnv(t, t.TempDir(), []string{"ask", "--question", "active users"}, "", nil)
+	if err == nil {
+		t.Fatal("expected failure when --file is missing")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "ask requires --file") {
+		t.Fatalf("expected missing-file error, got: %s", stderr)
+	}
+}
+
+func TestCLIAskFlagsOnlyValidForAsk(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+`)
+
+	_, stderr, err := runCLITestInDir(t, tmp, []string{"--file", usersPath, "--question", "names", "SELECT name FROM users"}, "")
+	if err == nil {
+		t.Fatal("expected query mode to reject ask-only --question")
+	}
+	if !strings.Contains(stderr, "invalid ask flag") || !strings.Contains(stderr, "--question") {
+		t.Fatalf("expected ask flag scope error, got: %q", stderr)
+	}
+
+	_, stderr, err = runCLITestInDir(t, tmp, []string{"--file", usersPath, "--dry-run", "SELECT name FROM users"}, "")
+	if err == nil {
+		t.Fatal("expected query mode to reject ask-only --dry-run")
+	}
+	if !strings.Contains(stderr, "invalid ask flag") || !strings.Contains(stderr, "--dry-run") {
+		t.Fatalf("expected dry-run scope error, got: %q", stderr)
+	}
+}
+
+func TestCLIAskRequiresAIConfig(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+
+	_, stderr, err := runCLITestInDirWithEnv(t, tmp, []string{"ask", "--file", usersPath, "--question", "active users"}, "", map[string]string{
+		"CSVQL_AI_API_KEY":  "",
+		"CSVQL_AI_ENDPOINT": "",
+		"CSVQL_AI_MODEL":    "",
+	})
+	if err == nil {
+		t.Fatal("expected failure when CSVQL_AI_API_KEY is missing")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "csvql_ai_api_key is required for ask mode") {
+		t.Fatalf("expected API config error, got: %s", stderr)
+	}
+}
+
+func TestCLIAskDryRunUsesSchemaOnlyPromptAndNoPersistence(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name,score
+1,Alice,10
+2,Bob,5
+`)
+
+	const sqlOutput = "SELECT name FROM users WHERE score > 7 ORDER BY name"
+	requestMu := sync.Mutex{}
+	requestError := ""
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			requestMu.Lock()
+			requestError = "request method was not POST"
+			requestMu.Unlock()
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			requestMu.Lock()
+			requestError = "failed to read AI request"
+			requestMu.Unlock()
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		var req chatCompletionRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			requestMu.Lock()
+			requestError = "invalid AI JSON request"
+			requestMu.Unlock()
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if len(req.Messages) != 2 {
+			requestMu.Lock()
+			requestError = "expected two request messages"
+			requestMu.Unlock()
+		}
+		prompt := req.Messages[1].Content
+		if !strings.Contains(prompt, "row_count") || !strings.Contains(prompt, "columns") {
+			requestMu.Lock()
+			requestError = "prompt missing schema metadata"
+			requestMu.Unlock()
+		}
+		if strings.Contains(string(raw), "Alice") || strings.Contains(string(raw), "Bob") || strings.Contains(string(raw), ".csvql") || strings.Contains(string(raw), ".csvql_history") {
+			requestMu.Lock()
+			requestError = "prompt leaked row values or local artifacts"
+			requestMu.Unlock()
+		}
+
+		resp := chatCompletionResponse{
+			Choices: []chatCompletionChoice{{
+				Message: chatMessage{Role: "assistant", Content: sqlOutput},
+			}},
+		}
+		payload, _ := json.Marshal(resp)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	output, _, err := runCLITestInDirWithEnv(t, tmp, []string{
+		"ask",
+		"--file", usersPath,
+		"--question", "high scoring users",
+		"--dry-run",
+		"--format", "table",
+	}, "", map[string]string{
+		"CSVQL_AI_API_KEY":  "secret-key",
+		"CSVQL_AI_ENDPOINT": server.URL + "/v1/chat/completions",
+		"CSVQL_AI_MODEL":    "test-model",
+	})
+	if err != nil {
+		t.Fatalf("dry-run ask failed: %v", err)
+	}
+	if strings.TrimSpace(output) != sqlOutput {
+		t.Fatalf("expected generated SQL output %q, got %q", sqlOutput, output)
+	}
+
+	requestMu.Lock()
+	requestFailure := requestError
+	requestMu.Unlock()
+	if requestFailure != "" {
+		t.Fatalf("AI request validation failed: %s", requestFailure)
+	}
+
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql")); err == nil {
+		t.Fatalf("expected ask dry-run to avoid creating .csvql")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql stat error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql_history")); err == nil {
+		t.Fatalf("expected ask dry-run to avoid creating .csvql_history")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql_history stat error: %v", err)
+	}
+
+}
+
+func TestCLIAskExecutesGeneratedSQL(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name,active
+1,Alice,1
+2,Bob,0
+3,Carol,1
+`)
+
+	sqlOutput := "SELECT name FROM users WHERE active = 1 ORDER BY id"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := chatCompletionResponse{
+			Choices: []chatCompletionChoice{{
+				Message: chatMessage{Role: "assistant", Content: sqlOutput},
+			}},
+		}
+		payload, _ := json.Marshal(resp)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	output, _, err := runCLITestInDirWithEnv(t, tmp, []string{
+		"ask",
+		"--file", usersPath,
+		"--question", "active users",
+		"--format", "json",
+	}, "", map[string]string{
+		"CSVQL_AI_API_KEY":  "secret-key",
+		"CSVQL_AI_ENDPOINT": server.URL + "/v1/chat/completions",
+		"CSVQL_AI_MODEL":    "test-model",
+	})
+	if err != nil {
+		t.Fatalf("ask execution failed: %v", err)
+	}
+
+	rows, err := parseJSONRows(output)
+	if err != nil {
+		t.Fatalf("decode ask output: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(rows))
+	}
+	if rows[0]["name"] != "Alice" || rows[1]["name"] != "Carol" {
+		t.Fatalf("unexpected rows: %#v", rows)
+	}
+
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql")); err == nil {
+		t.Fatalf("expected ask execution to avoid writing .csvql")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql stat error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql_history")); err == nil {
+		t.Fatalf("expected ask execution to avoid writing history")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql_history stat error: %v", err)
+	}
+}
+
+func TestCLIAskRejectsUnsafeGeneratedSQL(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := chatCompletionResponse{
+			Choices: []chatCompletionChoice{{
+				Message: chatMessage{Role: "assistant", Content: "DROP TABLE users;"},
+			}},
+		}
+		payload, _ := json.Marshal(resp)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	_, stderr, err := runCLITestInDirWithEnv(t, tmp, []string{
+		"ask",
+		"--file", usersPath,
+		"--question", "do something bad",
+	}, "", map[string]string{
+		"CSVQL_AI_API_KEY":  "secret-key",
+		"CSVQL_AI_ENDPOINT": server.URL + "/v1/chat/completions",
+		"CSVQL_AI_MODEL":    "test-model",
+	})
+	if err == nil {
+		t.Fatal("expected unsafe generated SQL to fail")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "disallowed") && !strings.Contains(strings.ToLower(stderr), "only select") {
+		t.Fatalf("expected unsafe SQL validation error, got: %s", stderr)
+	}
 }
 
 func TestCLIFileQuery(t *testing.T) {

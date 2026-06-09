@@ -9,8 +9,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,10 +24,12 @@ import (
 )
 
 const (
-	version          = "0.1.0"
-	savedQueriesFile = ".csvql"
-	historyFile      = ".csvql_history"
-	watchSeparator   = "---- watch update ----"
+	version           = "0.1.0"
+	savedQueriesFile  = ".csvql"
+	historyFile       = ".csvql_history"
+	watchSeparator    = "---- watch update ----"
+	defaultAIModel    = "gpt-4o-mini"
+	defaultAIEndpoint = "https://api.openai.com/v1/chat/completions"
 )
 
 const tuiDefaultFormat = "table"
@@ -49,6 +53,8 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	flagSet.Var(&filePaths, "file", "Input CSV/TSV file path, optionally as table=path.csv")
 	flagSet.Var(&tableNames, "table", "Explicit SQL table name (paired with each --file in order)")
 	format := flagSet.String("format", "table", "Output format: table|csv|json|tsv|markdown")
+	askQuestion := flagSet.String("question", "", "Natural-language question for ask mode")
+	dryRun := flagSet.Bool("dry-run", false, "Print generated SQL only for ask mode")
 	browseDir := flagSet.String("dir", ".", "Directory to browse files in tui mode")
 	sampleLimit := flagSet.Int("sample", 5, "Number of sample rows for schema output; 0 suppresses samples")
 	showVersion := flagSet.Bool("version", false, "Print version and exit")
@@ -132,6 +138,16 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 
 	command := strings.ToLower(strings.TrimSpace(commandArg))
+	if command != "ask" && (*askQuestion != "" || *dryRun) {
+		invalid := []string{}
+		if *askQuestion != "" {
+			invalid = append(invalid, "--question")
+		}
+		if *dryRun {
+			invalid = append(invalid, "--dry-run")
+		}
+		return fmt.Errorf("invalid ask flag(s): %s; usage: csvql ask --file ... --question QUESTION [--format ...] [--dry-run]\n\n%s", strings.Join(invalid, ", "), usage())
+	}
 
 	if command != "watch" && (interval.set || once.set) {
 		invalid := []string{}
@@ -206,6 +222,17 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return fmt.Errorf("invalid watch syntax: csvql watch [--file ...] [--table ...] [--format ...] [--interval DURATION] [--once] \"SQL_QUERY\"\n\n%s", usage())
 		}
 		return runWatch(ctx, flagArgs[0], filePaths, tableNames, stdout, *format, interval.value, once.value)
+	case "ask":
+		if len(filePaths) == 0 {
+			return fmt.Errorf("ask requires --file\n\n%s", usage())
+		}
+		if strings.TrimSpace(*askQuestion) == "" {
+			return fmt.Errorf("ask requires --question\n\n%s", usage())
+		}
+		if len(flagArgs) != 0 {
+			return fmt.Errorf("invalid ask syntax: csvql ask --file ... --question QUESTION [--format ...] [--dry-run]\n\n%s", usage())
+		}
+		return runAsk(ctx, *askQuestion, filePaths, tableNames, stdout, *format, *dryRun)
 	}
 
 	if len(flagArgs) != 0 {
@@ -218,6 +245,219 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	recordHistory := !*noHistory
 	return runQuery(ctx, commandArg, filePaths, tableNames, stdin, stdout, *format, recordHistory)
+}
+
+func runAsk(ctx context.Context, question string, filePaths repeatedValue, tableNames repeatedValue, stdout io.Writer, format string, dryRun bool) error {
+	sources, parsedTables, err := resolveSources(filePaths, tableNames, bytes.NewReader(nil))
+	if err != nil {
+		return err
+	}
+
+	client, err := newAIClient()
+	if err != nil {
+		return err
+	}
+	prompt, err := buildAISchemaPrompt(parsedTables)
+	if err != nil {
+		return fmt.Errorf("failed to build AI schema prompt: %w", err)
+	}
+	if len(sources) == 0 {
+		return fmt.Errorf("ask requires --file")
+	}
+
+	rawSQL, err := client.TranslateToSQL(ctx, prompt, question)
+	if err != nil {
+		return fmt.Errorf("failed to translate question: %w", err)
+	}
+	sql, err := validateGeneratedSQL(rawSQL)
+	if err != nil {
+		return err
+	}
+
+	if dryRun {
+		_, err := fmt.Fprintln(stdout, sql)
+		return err
+	}
+
+	return runQuery(ctx, sql, filePaths, tableNames, bytes.NewReader(nil), stdout, format, false)
+}
+
+func newAIClient() (*chatCompletionClient, error) {
+	apiKey := strings.TrimSpace(os.Getenv("CSVQL_AI_API_KEY"))
+	if apiKey == "" {
+		return nil, fmt.Errorf("CSVQL_AI_API_KEY is required for ask mode; dry-run still requires API configuration\n\nconfigure environment: CSVQL_AI_API_KEY, optional CSVQL_AI_ENDPOINT, optional CSVQL_AI_MODEL")
+	}
+	endpoint := strings.TrimSpace(os.Getenv("CSVQL_AI_ENDPOINT"))
+	if endpoint == "" {
+		endpoint = defaultAIEndpoint
+	}
+	model := strings.TrimSpace(os.Getenv("CSVQL_AI_MODEL"))
+	if model == "" {
+		model = defaultAIModel
+	}
+	return &chatCompletionClient{
+		apiKey:   apiKey,
+		endpoint: endpoint,
+		model:    model,
+		http:     http.DefaultClient,
+	}, nil
+}
+
+func buildAISchemaPrompt(tables []*input.Table) (string, error) {
+	type aiColumn struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	}
+	type aiTable struct {
+		TableName string     `json:"table_name"`
+		RowCount  int        `json:"row_count"`
+		Columns   []aiColumn `json:"columns"`
+	}
+
+	payload := make([]aiTable, 0, len(tables))
+	for _, table := range tables {
+		columns := make([]aiColumn, 0, len(table.Columns))
+		for _, column := range table.Columns {
+			columns = append(columns, aiColumn{
+				Name: column.Name,
+				Type: string(column.Type),
+			})
+		}
+		payload = append(payload, aiTable{
+			TableName: table.Name,
+			RowCount:  len(table.Rows),
+			Columns:   columns,
+		})
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type chatCompletionRequest struct {
+	Model       string        `json:"model"`
+	Messages    []chatMessage `json:"messages"`
+	Temperature float64       `json:"temperature"`
+}
+
+type chatCompletionChoice struct {
+	Message chatMessage `json:"message"`
+}
+
+type chatCompletionResponse struct {
+	Choices []chatCompletionChoice `json:"choices"`
+}
+
+type chatCompletionClient struct {
+	apiKey   string
+	endpoint string
+	model    string
+	http     *http.Client
+}
+
+func (c *chatCompletionClient) TranslateToSQL(ctx context.Context, schemaMetadata, question string) (string, error) {
+	reqPayload := chatCompletionRequest{
+		Model: c.model,
+		Messages: []chatMessage{
+			{
+				Role:    "system",
+				Content: "Translate natural-language data questions into SQL. Use only the provided schema metadata. Return only SQL.",
+			},
+			{
+				Role: "user",
+				Content: fmt.Sprintf("Question: %s\n\nSchema:\n%s\n\nReturn exactly one read-only SELECT/WITH statement.",
+					question, schemaMetadata),
+			},
+		},
+		Temperature: 0,
+	}
+	requestBody, err := json.Marshal(reqPayload)
+	if err != nil {
+		return "", fmt.Errorf("build AI request: %w", err)
+	}
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(requestBody))
+	if err != nil {
+		return "", fmt.Errorf("build AI request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+c.apiKey)
+
+	response, err := c.http.Do(request)
+	if err != nil {
+		return "", fmt.Errorf("AI request failed: %w", err)
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return "", fmt.Errorf("read AI response: %w", err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return "", fmt.Errorf("AI request failed: %s", response.Status)
+	}
+
+	var parsed chatCompletionResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("decode AI response: %w", err)
+	}
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		return "", fmt.Errorf("AI response missing SQL")
+	}
+
+	return sanitizeGeneratedSQL(parsed.Choices[0].Message.Content), nil
+}
+
+var unsafeSQLPattern = regexp.MustCompile(`(?i)\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|VACUUM)\b`)
+
+func validateGeneratedSQL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("generated SQL is empty")
+	}
+	if strings.Count(raw, ";") > 1 {
+		return "", fmt.Errorf("multiple statements are not supported")
+	}
+	if idx := strings.Index(raw, ";"); idx >= 0 {
+		trailing := strings.TrimSpace(raw[idx+1:])
+		raw = strings.TrimSpace(raw[:idx])
+		if raw == "" || trailing != "" {
+			return "", fmt.Errorf("only one SQL statement is supported")
+		}
+	}
+	upper := strings.ToUpper(strings.TrimLeft(raw, " \t\r\n"))
+	if !strings.HasPrefix(upper, "SELECT") && !strings.HasPrefix(upper, "WITH") {
+		return "", fmt.Errorf("only SELECT and WITH statements are supported")
+	}
+	if !strings.Contains(upper, "SELECT") {
+		return "", fmt.Errorf("generated SQL must contain SELECT")
+	}
+	if unsafeSQLPattern.MatchString(raw) {
+		return "", fmt.Errorf("generated SQL contains disallowed keywords")
+	}
+	return raw, nil
+}
+
+func sanitizeGeneratedSQL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "```") {
+		return raw
+	}
+	raw = strings.TrimPrefix(raw, "```")
+	if newline := strings.Index(raw, "\n"); newline >= 0 {
+		raw = raw[newline+1:]
+	}
+	if idx := strings.Index(raw, "```"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
 }
 
 func runWatch(ctx context.Context, query string, filePaths repeatedValue, tableNames repeatedValue, stdout io.Writer, format string, interval time.Duration, once bool) error {
@@ -1246,6 +1486,7 @@ func usage() string {
 	return strings.TrimSpace(`Usage:
   csvql [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--no-history] "SQL_QUERY"
   csvql watch [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--interval 1s] [--once] "SQL_QUERY"
+  csvql ask --file path [--file table=path] [--table name]... [--question QUESTION] [--format table|csv|json|tsv|markdown] [--dry-run]
   csvql save NAME "SQL_QUERY"
   csvql list
   csvql show NAME
@@ -1263,5 +1504,6 @@ Examples:
   csvql schema --file users.csv
   csvql schema --file users.csv --sample 3
   cat users.csv | csvql schema --format json
+  CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active user names"
 `)
 }

@@ -25,6 +25,7 @@ Current release tag: **not yet published**
 ```bash
 csvql [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--no-history] "SQL_QUERY"
 csvql watch [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--interval 1s] [--once] "SQL_QUERY"
+csvql ask --file path [--file table=path] [--table name]... --question QUESTION [--format table|json|csv|tsv|markdown] [--dry-run]
 csvql schema [--file path | --file table=path] [--table name]... [--sample N] [--format table|json]
 csvql save NAME "SQL_QUERY"
 csvql list
@@ -39,6 +40,7 @@ csvql tui [--dir DIR]
 - Inline table names using `--file table=path`.
 - Optional explicit table names with repeated `--table`.
 - Reading from `stdin` when no `--file` is required.
+- `ask` mode with local schema prompting for SQL generation.
 
 ## Table naming
 
@@ -76,6 +78,16 @@ The table name is normalized to SQL-safe lowercase identifiers.
   csvql watch --file users.csv "SELECT count(*) FROM users"
   csvql watch --interval 2s --once --file users=users.csv --file orders=orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
   ```
+- AI question-to-SQL:
+  ```bash
+  CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active user names"
+  CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active users older than 30" --format json
+  CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active users older than 30" --dry-run
+  ```
+- AI config:
+  - `CSVQL_AI_API_KEY` required
+  - `CSVQL_AI_ENDPOINT` optional (defaults to `https://api.openai.com/v1/chat/completions`)
+  - `CSVQL_AI_MODEL` optional (defaults to `gpt-4o-mini`)
 - stdin only:
   ```bash
   cat users.csv | csvql "SELECT count(*) FROM stdin"
@@ -202,6 +214,7 @@ From the repo root:
 - Watch mode is command-line explicit-file-only and does not support stdin-only watch sources.
 - Watch mode uses stdlib polling with `--interval` (default `1s`) and `--once` for deterministic single execution.
 - Watch mode is deterministic and avoids writing `.csvql` or `.csvql_history`.
+- `ask` mode is opt-in via `CSVQL_AI_API_KEY` and never writes `.csvql` or `.csvql_history`.
 - AI workflows, cloud integrations, and package publishing remain out of scope.
 - Saved queries and local history are persisted only as local `.csvql` and `.csvql_history` files in the current directory.
 - `csvql tui` does not write `.csvql` or `.csvql_history`.
