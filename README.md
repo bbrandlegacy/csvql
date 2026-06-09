@@ -29,6 +29,7 @@ csvql save NAME "SQL_QUERY"
 csvql list
 csvql show NAME
 csvql run NAME [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown]
+csvql tui [--dir DIR]
 ```
 
 `csvql` supports:
@@ -89,6 +90,18 @@ The table name is normalized to SQL-safe lowercase identifiers.
   - `.csvql` stores named queries as JSON in the current working directory.
   - `.csvql_history` appends successful ad-hoc query metadata as JSONL (`timestamp`, `sql`, `format`, `tables`).
   - No row values or sample data are written to `.csvql_history`.
+- Interactive session:
+  - `csvql tui` starts a deterministic line-oriented session.
+  - `csvql tui --dir DIR` lists supported `.csv`, `.tsv`, `.psv`, and `.txt` files in deterministic sorted order with normalized table names.
+  - Supported commands:
+    - `help` (print commands)
+    - `files` (re-list supported files)
+    - `use NUMBER|PATH` (select a file; relative paths prefer `--dir`)
+    - `sql SELECT ...` (set query)
+    - `format table|csv|tsv|json|markdown` (set result format)
+    - `run` (execute SQL)
+    - `schema` (inspect selected file schema)
+    - `quit` (exit)
 
 - Output format examples:
   ```bash
@@ -180,8 +193,9 @@ From the repo root:
 
 ## Limitations
 
-- No TUI, watch mode, AI workflows, cloud integrations, or package publishing.
+- No watch mode, AI workflows, cloud integrations, or package publishing.
 - Saved queries and local history are persisted only as local `.csvql` and `.csvql_history` files in the current directory.
+- `csvql tui` does not write `.csvql` or `.csvql_history`.
 - Scope is v0.1 query execution, schema preview, and output formatting.
 - Error messages are concise; stdin-only mode with no data prints a usage-oriented error.
 

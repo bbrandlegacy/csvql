@@ -827,6 +827,224 @@ func TestCLISchemaCommandNegativeSampleError(t *testing.T) {
 	}
 }
 
+func TestCLITuiStartupAndHelp(t *testing.T) {
+	tempDir := t.TempDir()
+	writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+`)
+
+	output, stderr, err := runCLITestInDir(t, tempDir, []string{"tui", "--dir", tempDir}, "help\nquit\n")
+	if err != nil {
+		t.Fatalf("tui startup failed: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("expected no stderr, got: %q", stderr)
+	}
+	if !strings.Contains(output, "Available commands:") {
+		t.Fatalf("expected help text on startup, got: %q", output)
+	}
+	if !strings.Contains(output, "csvql tui") {
+		t.Fatalf("expected startup banner, got: %q", output)
+	}
+	if !strings.Contains(output, "help") || !strings.Contains(output, "quit") {
+		t.Fatalf("expected help lines, got: %q", output)
+	}
+}
+
+func TestCLITuiFilesSortedAndRunFromIndex(t *testing.T) {
+	tempDir := t.TempDir()
+	writeTempCSV(t, tempDir, "z.csv", `id,name
+1,Zane
+2,Yuki
+`)
+	writeTempCSV(t, tempDir, "a.csv", `id,name
+1,Amy
+2,Ann
+`)
+	writeTempCSV(t, tempDir, "m.psv", `id|name
+1|May
+`)
+	writeTempCSV(t, tempDir, "b.tsv", "id	name\n1	Bea\n")
+	writeTempCSV(t, tempDir, "notes.md", `ignore`)
+
+	output, _, err := runCLITestInDir(t, tempDir, []string{"tui", "--dir", tempDir}, "files\nuse 1\nsql SELECT name FROM a ORDER BY name\nrun\nquit\n")
+	if err != nil {
+		t.Fatalf("tui file selection run failed: %v", err)
+	}
+
+	first := strings.Index(output, "1) a.csv (table: a)")
+	second := strings.Index(output, "2) b.tsv (table: b)")
+	third := strings.Index(output, "3) m.psv (table: m)")
+	fourth := strings.Index(output, "4) z.csv (table: z)")
+	if first == -1 || second == -1 || third == -1 || fourth == -1 {
+		t.Fatalf("expected sorted file list with normalized table names, got: %q", output)
+	}
+	if !(first < second && second < third && third < fourth) {
+		t.Fatalf("expected files listed in sorted order, got indexes: %d,%d,%d,%d", first, second, third, fourth)
+	}
+
+	if !strings.Contains(output, "Amy") || !strings.Contains(output, "Ann") {
+		t.Fatalf("unexpected run output, got: %q", output)
+	}
+}
+
+func TestCLITuiUsePathAndSchema(t *testing.T) {
+	tempDir := t.TempDir()
+	path := writeTempCSV(t, tempDir, "sales.txt", `id,name,amount
+1,North,10
+2,South,20
+`)
+
+	output, _, err := runCLITestInDir(t, tempDir, []string{"tui", "--dir", tempDir}, "use "+path+"\nschema\nquit\n")
+	if err != nil {
+		t.Fatalf("tui schema command failed: %v", err)
+	}
+	if !strings.Contains(output, "table: sales") {
+		t.Fatalf("expected schema table name, got: %q", output)
+	}
+	if !strings.Contains(output, "row_count: 2") {
+		t.Fatalf("expected row count in schema output, got: %q", output)
+	}
+}
+
+func TestCLITuiRelativePathPrefersBrowseDir(t *testing.T) {
+	workingDir := t.TempDir()
+	browseDir := filepath.Join(workingDir, "browse")
+	if err := os.Mkdir(browseDir, 0o755); err != nil {
+		t.Fatalf("create browse dir: %v", err)
+	}
+	writeTempCSV(t, workingDir, "users.csv", `id,name
+1,CWD
+`)
+	writeTempCSV(t, browseDir, "users.csv", `id,name
+1,BROWSE
+`)
+
+	output, _, err := runCLITestInDir(t, workingDir, []string{"tui", "--dir", browseDir}, "use users.csv\nsql SELECT name FROM users\nrun\nquit\n")
+	if err != nil {
+		t.Fatalf("tui relative path selection failed: %v", err)
+	}
+	if !strings.Contains(output, "BROWSE") || strings.Contains(output, "CWD") {
+		t.Fatalf("expected relative path to prefer browse dir, got: %q", output)
+	}
+}
+
+func TestCLITuiFormatAndErrorRecovery(t *testing.T) {
+	tempDir := t.TempDir()
+	writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+
+	output, stderr, err := runCLITestInDir(t, tempDir, []string{"tui", "--dir", tempDir}, "files\nuse 1\nsql SELECT bad FROM users\nrun\nsql SELECT name FROM users ORDER BY name\nformat json\nrun\nquit\n")
+	if err != nil {
+		t.Fatalf("tui error recovery test failed: %v", err)
+	}
+	if !strings.Contains(stderr, "query execution failed") {
+		t.Fatalf("expected query error message in stderr, got: out=%q stderr=%q", output, stderr)
+	}
+	if !strings.Contains(output, "\"name\": \"Alice\"") {
+		t.Fatalf("expected successful recovery run output, got: %q", output)
+	}
+}
+
+func TestCLITuiAllScriptedFormats(t *testing.T) {
+	tempDir := t.TempDir()
+	writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+`)
+
+	cases := []struct {
+		format string
+		want   string
+	}{
+		{format: "csv", want: "name\nAlice\n"},
+		{format: "tsv", want: "name\nAlice\n"},
+		{format: "markdown", want: "| name |"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.format, func(t *testing.T) {
+			output, _, err := runCLITestInDir(t, tempDir, []string{"tui", "--dir", tempDir}, "use 1\nsql SELECT name FROM users\nformat "+tc.format+"\nrun\nquit\n")
+			if err != nil {
+				t.Fatalf("tui %s format failed: %v", tc.format, err)
+			}
+			if !strings.Contains(output, tc.want) {
+				t.Fatalf("expected %s output to contain %q, got: %q", tc.format, tc.want, output)
+			}
+		})
+	}
+}
+
+func TestCLITuiRejectsNonTUIFlags(t *testing.T) {
+	tempDir := t.TempDir()
+	writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+`)
+
+	_, stderr, err := runCLITestInDir(t, tempDir, []string{"tui", "--dir", tempDir, "--format", "json"}, "quit\n")
+	if err == nil {
+		t.Fatal("expected tui to reject non-tui flags")
+	}
+	if !strings.Contains(stderr, "invalid tui flag") || !strings.Contains(stderr, "--format") {
+		t.Fatalf("expected invalid tui flag error, got: %q", stderr)
+	}
+
+	_, stderr, err = runCLITestInDir(t, tempDir, []string{"tui", "--version"}, "quit\n")
+	if err == nil {
+		t.Fatal("expected tui to reject --version")
+	}
+	if !strings.Contains(stderr, "invalid tui flag") || !strings.Contains(stderr, "--version") {
+		t.Fatalf("expected invalid tui --version error, got: %q", stderr)
+	}
+}
+
+func TestCLIDirFlagOnlyValidForTUI(t *testing.T) {
+	tempDir := t.TempDir()
+	path := writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+`)
+
+	_, stderr, err := runCLITestInDir(t, tempDir, []string{"--dir", tempDir, "--file", path, "SELECT name FROM users"}, "")
+	if err == nil {
+		t.Fatal("expected non-tui command to reject --dir")
+	}
+	if !strings.Contains(stderr, "--dir is only supported") {
+		t.Fatalf("expected --dir scope error, got: %q", stderr)
+	}
+
+	_, stderr, err = runCLITestInDir(t, tempDir, []string{"--dir", tempDir, "--version"}, "")
+	if err == nil {
+		t.Fatal("expected --version with --dir to reject --dir")
+	}
+	if !strings.Contains(stderr, "--dir is only supported") {
+		t.Fatalf("expected --dir version scope error, got: %q", stderr)
+	}
+}
+
+func TestCLITuiNoPersistenceFiles(t *testing.T) {
+	tempDir := t.TempDir()
+	writeTempCSV(t, tempDir, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+
+	_, _, err := runCLITestInDir(t, tempDir, []string{"tui", "--dir", tempDir}, "use 1\nsql SELECT name FROM users\nrun\nquit\n")
+	if err != nil {
+		t.Fatalf("tui no-persistence run failed: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(tempDir, ".csvql")); err == nil {
+		t.Fatalf("expected interactive tui to avoid creating .csvql")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql stat error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, ".csvql_history")); err == nil {
+		t.Fatalf("expected interactive tui to avoid creating .csvql_history")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql_history stat error: %v", err)
+	}
+}
+
 func writeTempCSV(t *testing.T, dir, name, contents string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)

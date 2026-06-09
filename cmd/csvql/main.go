@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +26,10 @@ const (
 	savedQueriesFile = ".csvql"
 	historyFile      = ".csvql_history"
 )
+
+const tuiDefaultFormat = "table"
+
+var errTUIQuit = errors.New("quit")
 
 func main() {
 	if err := execute(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -41,6 +48,7 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	flagSet.Var(&filePaths, "file", "Input CSV/TSV file path, optionally as table=path.csv")
 	flagSet.Var(&tableNames, "table", "Explicit SQL table name (paired with each --file in order)")
 	format := flagSet.String("format", "table", "Output format: table|csv|json|tsv|markdown")
+	browseDir := flagSet.String("dir", ".", "Directory to browse files in tui mode")
 	sampleLimit := flagSet.Int("sample", 5, "Number of sample rows for schema output; 0 suppresses samples")
 	showVersion := flagSet.Bool("version", false, "Print version and exit")
 	noHistory := flagSet.Bool("no-history", false, "Disable writing query history for ad-hoc query execution")
@@ -74,12 +82,38 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	flagArgs := append(commandTail, flagSet.Args()...)
+
+	if strings.EqualFold(strings.TrimSpace(commandArg), "tui") {
+		if len(flagArgs) != 0 {
+			return fmt.Errorf("invalid tui syntax: csvql tui [--dir DIR]\n\n%s", usage())
+		}
+		invalidTUIFlags := []string{}
+		flagSet.Visit(func(f *flag.Flag) {
+			if f.Name != "dir" {
+				invalidTUIFlags = append(invalidTUIFlags, "--"+f.Name)
+			}
+		})
+		if len(invalidTUIFlags) > 0 {
+			return fmt.Errorf("invalid tui flag(s): %s; usage: csvql tui [--dir DIR]", strings.Join(invalidTUIFlags, ", "))
+		}
+		return runTUI(ctx, stdin, stdout, stderr, *browseDir)
+	}
+
+	usedDirFlag := false
+	flagSet.Visit(func(f *flag.Flag) {
+		if f.Name == "dir" {
+			usedDirFlag = true
+		}
+	})
+	if usedDirFlag {
+		return fmt.Errorf("--dir is only supported with: csvql tui [--dir DIR]")
+	}
+
 	if *showVersion {
 		fmt.Fprintf(stdout, "csvql %s\n", version)
 		return nil
 	}
-
-	flagArgs := append(commandTail, flagSet.Args()...)
 
 	if len(commandArg) == 0 {
 		if len(flagArgs) == 0 {
@@ -93,11 +127,6 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 
 	command := strings.ToLower(strings.TrimSpace(commandArg))
-
-	if *showVersion {
-		fmt.Fprintf(stdout, "csvql %s\n", version)
-		return nil
-	}
 
 	if command == "version" && len(flagArgs) == 0 {
 		fmt.Fprintf(stdout, "csvql %s\n", version)
@@ -201,6 +230,364 @@ func runQuery(ctx context.Context, query string, filePaths repeatedValue, tableN
 	}
 
 	return nil
+}
+
+func runTUI(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, directory string) error {
+	session := &tuiSession{
+		Dir:        directory,
+		Format:     tuiDefaultFormat,
+		Prompt:     "csvql> ",
+		InputFiles: []tuiFile{},
+	}
+	if strings.TrimSpace(session.Dir) == "" {
+		session.Dir = "."
+	}
+	session.Dir = filepath.Clean(session.Dir)
+
+	files, err := resolveBrowserFiles(session.Dir)
+	if err != nil {
+		return err
+	}
+	session.InputFiles = files
+
+	_, err = fmt.Fprintln(stdout, "csvql tui")
+	if err != nil {
+		return err
+	}
+	if err := printTUIHelp(stdout); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(stdout, "browse directory: %s\n", session.Dir); err != nil {
+		return err
+	}
+	if err := printTUIFiles(session, stdout); err != nil {
+		return err
+	}
+
+	scanner := bufio.NewScanner(stdin)
+	for {
+		if _, err := fmt.Fprint(stdout, session.Prompt); err != nil {
+			return err
+		}
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return err
+			}
+			return nil
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if err := runTUICommand(ctx, session, line, stdout); err != nil {
+			if errors.Is(err, errTUIQuit) {
+				return nil
+			}
+			if _, err := fmt.Fprintln(stderr, "error:", err); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func runTUICommand(ctx context.Context, session *tuiSession, line string, stdout io.Writer) error {
+	command, argument := splitTUILine(line)
+	switch command {
+	case "help":
+		if argument != "" {
+			return fmt.Errorf("help takes no arguments")
+		}
+		return printTUIHelp(stdout)
+	case "files":
+		if argument != "" {
+			return fmt.Errorf("files takes no arguments")
+		}
+		return printTUIFiles(session, stdout)
+	case "use":
+		if argument == "" {
+			return fmt.Errorf("use requires NUMBER or PATH")
+		}
+		return applyTUISelection(ctx, session, argument)
+	case "sql":
+		query := strings.TrimSpace(argument)
+		if query == "" {
+			return fmt.Errorf("sql requires a query; usage: sql SELECT ...")
+		}
+		session.CurrentQuery = query
+		_, err := fmt.Fprintln(stdout, "query set")
+		return err
+	case "format":
+		f := strings.ToLower(strings.TrimSpace(argument))
+		switch f {
+		case "table", "csv", "tsv", "json", "markdown":
+			session.Format = f
+			_, err := fmt.Fprintf(stdout, "format set to %s\n", session.Format)
+			return err
+		case "":
+			return fmt.Errorf("format requires one of table|csv|json|tsv|markdown")
+		default:
+			return fmt.Errorf("unsupported format %q", f)
+		}
+	case "run":
+		if argument != "" {
+			return fmt.Errorf("run takes no arguments")
+		}
+		return runTUIQuery(ctx, session, stdout)
+	case "schema":
+		if argument != "" {
+			return fmt.Errorf("schema takes no arguments")
+		}
+		return showTUISchema(stdout, session)
+	case "quit":
+		if argument != "" {
+			return fmt.Errorf("quit takes no arguments")
+		}
+		return errTUIQuit
+	default:
+		return fmt.Errorf("unknown command %q", command)
+	}
+}
+
+func splitTUILine(raw string) (command string, argument string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	parts := strings.Fields(raw)
+	command = strings.ToLower(parts[0])
+	if len(parts) > 1 {
+		argument = strings.TrimSpace(raw[len(parts[0]):])
+	}
+	return command, argument
+}
+
+func printTUIHelp(output io.Writer) error {
+	helpText := `Available commands:
+  help                         show commands
+  files                        list supported files in current directory
+  use <NUMBER|PATH>            select file by list number or path
+  sql SELECT ...                set SQL query
+  format table|csv|tsv|json|markdown  set result format
+  run                          execute current SQL
+  schema                       print schema for selected file
+  quit                         exit`
+	_, err := fmt.Fprintln(output, helpText)
+	return err
+}
+
+type tuiFile struct {
+	Path  string
+	Name  string
+	Table string
+}
+
+type tuiSelection struct {
+	Path       string
+	Table      string
+	Data       []byte
+	TableModel *input.Table
+}
+
+type tuiSession struct {
+	Dir          string
+	Format       string
+	Prompt       string
+	InputFiles   []tuiFile
+	CurrentQuery string
+	Selected     tuiSelection
+}
+
+func printTUIFiles(session *tuiSession, output io.Writer) error {
+	files, err := resolveBrowserFiles(session.Dir)
+	if err != nil {
+		return err
+	}
+	session.InputFiles = files
+	if len(files) == 0 {
+		_, err := fmt.Fprintf(output, "no supported files in %s\n", session.Dir)
+		return err
+	}
+	for idx, file := range files {
+		_, err := fmt.Fprintf(output, "%d) %s (table: %s)\n", idx+1, file.Name, file.Table)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyTUISelection(ctx context.Context, session *tuiSession, rawArgument string) error {
+	_ = ctx
+	arg := strings.TrimSpace(rawArgument)
+	if arg == "" {
+		return fmt.Errorf("use requires NUMBER or PATH")
+	}
+
+	if n, err := strconv.Atoi(arg); err == nil {
+		selected, err := selectFromFiles(session, n-1)
+		if err != nil {
+			return err
+		}
+		return selectTUIFile(session, selected.Path)
+	}
+
+	path, err := resolveTUIPath(session.Dir, arg)
+	if err != nil {
+		return err
+	}
+	return selectTUIFile(session, path)
+}
+
+func runTUIQuery(ctx context.Context, session *tuiSession, stdout io.Writer) error {
+	if strings.TrimSpace(session.CurrentQuery) == "" {
+		return fmt.Errorf("no SQL set; use: sql SELECT ...")
+	}
+	if session.Selected.TableModel == nil {
+		return fmt.Errorf("no file selected; use: use <NUMBER|PATH>")
+	}
+
+	eng, err := engine.NewInMemoryEngine()
+	if err != nil {
+		return fmt.Errorf("failed to initialize engine: %w", err)
+	}
+	defer eng.Close()
+
+	if err := eng.RegisterTable(ctx, session.Selected.TableModel); err != nil {
+		return fmt.Errorf("failed to register table %q: %w", session.Selected.TableModel.Name, err)
+	}
+
+	result, err := eng.Query(ctx, session.CurrentQuery)
+	if err != nil {
+		return fmt.Errorf("query execution failed: %w", err)
+	}
+
+	if err := output.Render(result, session.Format, stdout); err != nil {
+		return fmt.Errorf("failed to render output: %w", err)
+	}
+
+	return nil
+}
+
+func showTUISchema(output io.Writer, session *tuiSession) error {
+	if session.Selected.TableModel == nil {
+		return fmt.Errorf("no file selected; use: use <NUMBER|PATH>")
+	}
+	summaries, err := buildSchemaSummaries([]registeredSource{{
+		Name:  session.Selected.TableModel.Name,
+		Data:  session.Selected.Data,
+		Label: session.Selected.Path,
+	}}, []*input.Table{session.Selected.TableModel}, 5)
+	if err != nil {
+		return err
+	}
+	return renderSchemaOutput(summaries, "table", output)
+}
+
+func selectTUIFile(session *tuiSession, path string) error {
+	table, data, err := parseLocalFileForTUI(path)
+	if err != nil {
+		return err
+	}
+	session.Selected.Path = path
+	session.Selected.Table = table.Name
+	session.Selected.TableModel = table
+	session.Selected.Data = data
+	return nil
+}
+
+func parseLocalFileForTUI(path string) (*input.Table, []byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read %q: %w", path, err)
+	}
+	if len(data) == 0 {
+		return nil, nil, fmt.Errorf("file %q is empty", path)
+	}
+
+	table, err := input.ParseReader(bytes.NewReader(data), input.ParseOptions{
+		Name:      defaultTableName(path),
+		Delimiter: 0,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse %q: %w", path, err)
+	}
+	return table, data, nil
+}
+
+func resolveTUIPath(baseDir string, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("file path required")
+	}
+
+	candidate := raw
+	if filepath.IsAbs(raw) {
+		if _, err := os.Stat(candidate); err != nil {
+			return "", fmt.Errorf("file not found: %q", raw)
+		}
+		if !isSupportedDataFile(candidate) {
+			return "", fmt.Errorf("unsupported file type: %q", raw)
+		}
+		return filepath.Clean(candidate), nil
+	}
+
+	baseCandidate := filepath.Join(baseDir, raw)
+	if _, err := os.Stat(baseCandidate); err == nil {
+		candidate = baseCandidate
+	} else if _, err := os.Stat(candidate); err != nil {
+		return "", fmt.Errorf("file not found: %q", raw)
+	}
+	if !isSupportedDataFile(candidate) {
+		return "", fmt.Errorf("unsupported file type: %q", raw)
+	}
+	return filepath.Clean(candidate), nil
+}
+
+func isSupportedDataFile(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".csv", ".tsv", ".psv", ".txt":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveBrowserFiles(dir string) ([]tuiFile, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read --dir %q: %w", dir, err)
+	}
+
+	files := make([]tuiFile, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !isSupportedDataFile(name) {
+			continue
+		}
+		files = append(files, tuiFile{
+			Path:  filepath.Join(dir, name),
+			Name:  name,
+			Table: defaultTableName(name),
+		})
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
+	})
+	return files, nil
+}
+
+func selectFromFiles(session *tuiSession, idx int) (tuiFile, error) {
+	if len(session.InputFiles) == 0 {
+		return tuiFile{}, fmt.Errorf("no files listed yet")
+	}
+	if idx < 0 || idx >= len(session.InputFiles) {
+		return tuiFile{}, fmt.Errorf("invalid file number: %d", idx+1)
+	}
+	return session.InputFiles[idx], nil
 }
 
 func resolveSources(filePaths repeatedValue, tableNames repeatedValue, stdin io.Reader) ([]registeredSource, []*input.Table, error) {
@@ -708,6 +1095,7 @@ func usage() string {
   csvql show NAME
   csvql run NAME [--file path] [--file table=path] [--table name]...
   csvql schema [--file path] [--file table=path] [--table name]...
+  csvql tui [--dir DIR]
 
 Examples:
   csvql --file users.csv --file orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
