@@ -29,9 +29,11 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	flagSet := flag.NewFlagSet("csvql", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
 
-	queryFile := flagSet.String("file", "", "Input CSV/TSV file path")
-	tableName := flagSet.String("table", "", "Explicit SQL table name")
-	format := flagSet.String("format", "table", "Output format: table|csv|tsv|json|markdown")
+	var filePaths repeatedValue
+	var tableNames repeatedValue
+	flagSet.Var(&filePaths, "file", "Input CSV/TSV file path, optionally as table=path.csv")
+	flagSet.Var(&tableNames, "table", "Explicit SQL table name (paired with each --file in order)")
+	format := flagSet.String("format", "table", "Output format: table|csv|json|tsv|markdown")
 	showVersion := flagSet.Bool("version", false, "Print version and exit")
 
 	parseArgs := args
@@ -77,27 +79,73 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return fmt.Errorf("missing SQL query\n\n%s", usage())
 	}
 
-	sourceName, sourceData, err := resolveSource(*queryFile, stdin)
+	fileSpecs, remainingTables, err := resolveFileTableNames(filePaths, tableNames)
 	if err != nil {
 		return err
 	}
 
-	resolvedTable := strings.TrimSpace(*tableName)
-	if resolvedTable == "" {
-		defaultName := strings.TrimSuffix(filepath.Base(sourceName), filepath.Ext(filepath.Base(sourceName)))
-		resolvedTable = input.NormalizeIdentifier(defaultName)
-	}
-	resolvedTable = input.NormalizeIdentifier(resolvedTable)
-	if resolvedTable == "" {
-		resolvedTable = "data"
+	sources := make([]registeredSource, 0, len(fileSpecs))
+	for _, spec := range fileSpecs {
+		data, err := os.ReadFile(spec.Path)
+		if err != nil {
+			return fmt.Errorf("cannot read --file %q: %w", spec.Path, err)
+		}
+		if len(data) == 0 {
+			return fmt.Errorf("--file %q is empty", spec.Path)
+		}
+		sources = append(sources, registeredSource{
+			Name:  spec.Table,
+			Data:  data,
+			Label: spec.Path,
+		})
 	}
 
-	table, err := input.ParseReader(bytes.NewReader(sourceData), input.ParseOptions{
-		Name:      resolvedTable,
-		Delimiter: 0,
-	})
+	stdinData, hasStdin, err := readStdin(stdin)
 	if err != nil {
-		return fmt.Errorf("failed to parse input: %w", err)
+		return fmt.Errorf("failed to read stdin: %w", err)
+	}
+
+	if !hasStdin && len(sources) == 0 {
+		if isTTY(stdin) {
+			return fmt.Errorf("no input source: provide --file or pipe delimited data to stdin\n\n%s", usage())
+		}
+		return fmt.Errorf("no input found on stdin")
+	}
+
+	if hasStdin {
+		stdinTable := "stdin"
+		if len(remainingTables) > 0 {
+			stdinTable = input.NormalizeIdentifier(strings.TrimSpace(remainingTables[0]))
+			if stdinTable == "" {
+				stdinTable = "stdin"
+			}
+			remainingTables = remainingTables[1:]
+		}
+		sources = append(sources, registeredSource{
+			Name:  stdinTable,
+			Data:  stdinData,
+			Label: "stdin",
+		})
+	}
+
+	if len(remainingTables) > 0 {
+		return fmt.Errorf("too many --table values: %d", len(remainingTables))
+	}
+
+	if err := validateUniqueTableNames(sources); err != nil {
+		return err
+	}
+
+	parsedTables := make([]*input.Table, 0, len(sources))
+	for _, source := range sources {
+		table, err := input.ParseReader(bytes.NewReader(source.Data), input.ParseOptions{
+			Name:      source.Name,
+			Delimiter: 0,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to parse %s: %w", source.Label, err)
+		}
+		parsedTables = append(parsedTables, table)
 	}
 
 	eng, err := engine.NewInMemoryEngine()
@@ -106,8 +154,10 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	defer eng.Close()
 
-	if err := eng.RegisterTable(ctx, table); err != nil {
-		return fmt.Errorf("failed to register table: %w", err)
+	for _, table := range parsedTables {
+		if err := eng.RegisterTable(ctx, table); err != nil {
+			return fmt.Errorf("failed to register table %q: %w", table.Name, err)
+		}
 	}
 
 	result, err := eng.Query(ctx, query)
@@ -122,30 +172,149 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func resolveSource(file string, stdin io.Reader) (string, []byte, error) {
-	if file != "" {
-		data, err := os.ReadFile(file)
+type repeatedValue []string
+
+func (r *repeatedValue) String() string {
+	return strings.Join(*r, ",")
+}
+
+func (r *repeatedValue) Set(value string) error {
+	*r = append(*r, value)
+	return nil
+}
+
+type resolvedFile struct {
+	Path  string
+	Table string
+}
+
+type registeredSource struct {
+	Name  string
+	Data  []byte
+	Label string
+}
+
+func resolveFileTableNames(fileValues, tableValues repeatedValue) ([]resolvedFile, []string, error) {
+	tableQueue := make([]string, len(tableValues))
+	copy(tableQueue, tableValues)
+
+	files := make([]resolvedFile, 0, len(fileValues))
+	for _, raw := range fileValues {
+		path, table, inline, err := parseFileSpec(raw)
 		if err != nil {
-			return "", nil, fmt.Errorf("cannot read --file %q: %w", file, err)
+			return nil, nil, err
 		}
-		if len(data) == 0 {
-			return "", nil, fmt.Errorf("--file %q is empty", file)
+
+		if table == "" {
+			if len(tableQueue) > 0 {
+				table = tableQueue[0]
+				tableQueue = tableQueue[1:]
+			} else {
+				table = defaultTableName(path)
+			}
+		} else if inline {
+			// keep explicit inline table name
 		}
-		return file, data, nil
+
+		table = input.NormalizeIdentifier(strings.TrimSpace(table))
+		if table == "" {
+			table = "data"
+		}
+
+		files = append(files, resolvedFile{
+			Path:  path,
+			Table: table,
+		})
 	}
 
+	return files, tableQueue, nil
+}
+
+func parseFileSpec(raw string) (path string, table string, inline bool, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", false, fmt.Errorf("invalid --file value")
+	}
+
+	if _, err := os.Stat(raw); err == nil || !os.IsNotExist(err) {
+		return raw, "", false, nil
+	}
+
+	idx := strings.Index(raw, "=")
+	if idx <= 0 {
+		return raw, "", false, nil
+	}
+	if idx == len(raw)-1 {
+		return "", "", false, fmt.Errorf("invalid --file %q: missing path after '='", raw)
+	}
+
+	table = strings.TrimSpace(raw[:idx])
+	path = strings.TrimSpace(raw[idx+1:])
+	if table == "" || path == "" {
+		return "", "", false, fmt.Errorf("invalid --file value %q", raw)
+	}
+
+	if isSimpleIdentifier(table) {
+		return path, table, true, nil
+	}
+
+	return raw, "", false, nil
+}
+
+func isSimpleIdentifier(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if i == 0 {
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '_' {
+				return false
+			}
+			continue
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func readStdin(stdin io.Reader) ([]byte, bool, error) {
 	if isTTY(stdin) {
-		return "", nil, fmt.Errorf("no input source: provide --file or pipe delimited data to stdin\n\n%s", usage())
+		return nil, false, nil
 	}
 
 	data, err := io.ReadAll(stdin)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to read stdin: %w", err)
+		return nil, false, err
 	}
 	if len(data) == 0 {
-		return "", nil, fmt.Errorf("no input found on stdin")
+		return nil, false, nil
 	}
-	return "stdin", data, nil
+	return data, true, nil
+}
+
+func defaultTableName(path string) string {
+	base := filepath.Base(path)
+	name := strings.TrimSuffix(base, filepath.Ext(base))
+	name = input.NormalizeIdentifier(name)
+	if name == "" {
+		return "data"
+	}
+	return name
+}
+
+func validateUniqueTableNames(sources []registeredSource) error {
+	seen := map[string]bool{}
+	for _, source := range sources {
+		name := strings.ToLower(strings.TrimSpace(source.Name))
+		if seen[name] {
+			return fmt.Errorf("duplicate table name %q", source.Name)
+		}
+		seen[name] = true
+	}
+	return nil
 }
 
 func isTTY(in io.Reader) bool {
@@ -157,16 +326,20 @@ func isTTY(in io.Reader) bool {
 	if err != nil {
 		return false
 	}
+
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func usage() string {
 	return strings.TrimSpace(`Usage:
-  csvql [--file path] [--table name] [--format table|csv|json|tsv|markdown] "SQL_QUERY"
+  csvql [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] "SQL_QUERY"
 
 Examples:
-  cat data.csv | csvql "SELECT count(*) FROM stdin"
-  csvql --file data.tsv --format json "SELECT * FROM data WHERE status = 'active'"
+  csvql --file users.csv --file orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
+  csvql --file users.csv --table u --file orders.csv --table o "SELECT u.name, o.total FROM u JOIN o ON u.id = o.user_id"
+  csvql --file u=users.csv --file o=orders.csv "SELECT u.name, o.total FROM u JOIN o ON u.id = o.user_id"
+  cat users.csv | csvql "SELECT count(*) FROM stdin"
+  csvql "SELECT * FROM data WHERE age > 30" --file data.csv
   csvql --version
 `)
 }
