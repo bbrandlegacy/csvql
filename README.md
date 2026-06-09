@@ -1,248 +1,359 @@
 # csvql
 
-`csvql` is a small Go CLI that loads local delimited files (CSV/TSV/pipe/semicolon) into an in-memory SQL database so you can run SQL directly from your shell.
+<p align="center">
+  <strong>SQL for your CSVs, right from the terminal.</strong>
+</p>
 
-Current release tag: **not yet published**
+<p align="center">
+  Query local CSV, TSV, pipe, and semicolon-delimited files with familiar SQL. Join files, preview schemas, save useful queries, watch changing data, ask AI for SQL, or expose safe tools over MCP.
+</p>
 
-## Install and build
+<p align="center">
+  <a href="https://github.com/bbrandlegacy/csvql/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bbrandlegacy/csvql/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.22+-00ADD8?logo=go&logoColor=white">
+  <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.1.0-blue">
+</p>
 
-- Install from source:
-  ```bash
-  go install github.com/bbrandlegacy/csvql/cmd/csvql@main
-  ```
-- To install from a tagged release, use `go install github.com/bbrandlegacy/csvql/cmd/csvql@vX.Y.Z` after a tag is created.
-- Build locally:
-  ```bash
-  go build -o csvql ./cmd/csvql
-  ```
-- Run from source while developing:
-  ```bash
-  go run ./cmd/csvql "SELECT * FROM data" --file data.csv
-  ```
+`csvql` is a small Go CLI for people who already know the question they want to ask, but do not want to import a spreadsheet, open a database client, or write a one-off parser first.
 
-## Usage
+Give it a file and a SQL query:
+
+```bash
+csvql --file users.csv "SELECT name, city FROM users WHERE active = 1 ORDER BY name"
+```
+
+Need a join?
+
+```bash
+csvql \
+  --file users=users.csv \
+  --file orders=orders.csv \
+  "SELECT users.name, sum(orders.total) AS spend
+   FROM users
+   JOIN orders ON users.id = orders.user_id
+   GROUP BY users.name
+   ORDER BY spend DESC"
+```
+
+## Why csvql?
+
+- **No server to start**: files are loaded into an in-memory SQL engine per command.
+- **Joins without ceremony**: pass multiple `--file` values and query across them.
+- **Shell-native output**: render as aligned tables, JSON, CSV, TSV, or Markdown.
+- **Friendly discovery**: inspect file schemas before writing the query.
+- **Workflow memory**: save named queries and keep lightweight local query history.
+- **Live iteration**: rerun queries when watched files change.
+- **AI optional, not required**: ask natural-language questions using your own API key; only schema context is sent.
+- **Agent-ready**: expose deterministic `csvql_schema` and `csvql_query` tools over MCP stdio.
+
+## Install
+
+### From source
+
+```bash
+go install github.com/bbrandlegacy/csvql/cmd/csvql@main
+```
+
+### Build locally
+
+```bash
+git clone https://github.com/bbrandlegacy/csvql.git
+cd csvql
+go build -o csvql ./cmd/csvql
+./csvql --version
+```
+
+Tagged release installs will use this shape once a release tag exists:
+
+```bash
+go install github.com/bbrandlegacy/csvql/cmd/csvql@vX.Y.Z
+```
+
+## Five-minute tour
+
+Create a tiny dataset:
+
+```bash
+cat > users.csv <<'CSV'
+id,name,city,active
+1,Alice,Boston,1
+2,Bob,Denver,0
+3,Carol,Boston,1
+CSV
+
+cat > orders.csv <<'CSV'
+id,user_id,total
+100,1,42.50
+101,1,15.00
+102,3,99.00
+CSV
+```
+
+Query one file:
+
+```bash
+csvql --file users.csv "SELECT name, city FROM users WHERE active = 1"
+```
+
+Join two files:
+
+```bash
+csvql --file users=users.csv --file orders=orders.csv \
+  "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
+```
+
+Get JSON for scripts:
+
+```bash
+csvql --format json --file users.csv "SELECT name FROM users ORDER BY name"
+```
+
+Preview a schema:
+
+```bash
+csvql schema --file users.csv
+```
+
+Start an interactive session:
+
+```bash
+csvql tui --dir .
+```
+
+## Commands
 
 ```bash
 csvql [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--no-history] "SQL_QUERY"
-csvql watch [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--interval 1s] [--once] "SQL_QUERY"
-csvql ask --file path [--file table=path] [--table name]... --question QUESTION [--format table|json|csv|tsv|markdown] [--dry-run]
 csvql schema [--file path | --file table=path] [--table name]... [--sample N] [--format table|json]
 csvql save NAME "SQL_QUERY"
 csvql list
 csvql show NAME
 csvql run NAME [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown]
+csvql watch [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--interval 1s] [--once] "SQL_QUERY"
 csvql tui [--dir DIR]
+csvql ask --file path [--file table=path] [--table name]... --question QUESTION [--format table|json|csv|tsv|markdown] [--dry-run]
 csvql mcp
 ```
 
-`csvql` supports:
-- Single-file query with `--file` and automatic table naming.
-- Multiple `--file` values in one invocation for joins.
-- Inline table names using `--file table=path`.
-- Optional explicit table names with repeated `--table`.
-- Reading from `stdin` when no `--file` is required.
-- `ask` mode with local schema prompting for SQL generation.
-- `mcp` mode for MCP clients over stdio JSON-RPC (`initialize`, `tools/list`, `tools/call`).
-
 ## Table naming
 
-- `--file data.csv` registers as `data`.
-- `--file orders.tsv` registers as `orders`.
-- `--file table=path.csv` registers as `table`.
-- `stdin` is used for piped data unless `--table NAME` is provided for stdin.
+`csvql` normalizes table names into SQL-safe lowercase identifiers.
 
-The table name is normalized to SQL-safe lowercase identifiers.
+| Input | Registered table |
+| --- | --- |
+| `--file data.csv` | `data` |
+| `--file orders.tsv` | `orders` |
+| `--file users=people.csv` | `users` |
+| piped stdin | `stdin` |
 
-## Query examples
+You can also pair repeated `--file` and `--table` values:
 
-- Single file:
-  ```bash
-  csvql --file data.csv "SELECT name, age FROM data WHERE age > 30"
-  ```
-- Query with SQL before flags:
-  ```bash
-  csvql "SELECT name FROM data WHERE age > 30" --file data.csv
-  ```
-- Multi-file join:
-  ```bash
-  csvql --file users.csv --file orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
-  ```
-- Explicit joined aliases:
-  ```bash
-  csvql --file users.csv --table u --file orders.csv --table o "SELECT u.name, o.total FROM u JOIN o ON u.id = o.user_id"
-  ```
-- Inline `table=path` syntax:
-  ```bash
-  csvql --file users=users.csv --file orders=orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
-  ```
-- Watch mode:
-  ```bash
-  csvql watch --file users.csv "SELECT count(*) FROM users"
-  csvql watch --interval 2s --once --file users=users.csv --file orders=orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
-  ```
-- AI question-to-SQL:
-  ```bash
-  CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active user names"
-  CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active users older than 30" --format json
-  CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active users older than 30" --dry-run
-  ```
-- AI config:
-  - `CSVQL_AI_API_KEY` required
-  - `CSVQL_AI_ENDPOINT` optional (defaults to `https://api.openai.com/v1/chat/completions`)
-  - `CSVQL_AI_MODEL` optional (defaults to `gpt-4o-mini`)
-- stdin only:
-  ```bash
-  cat users.csv | csvql "SELECT count(*) FROM stdin"
-  ```
-- stdin + file join:
-  ```bash
-  cat users.csv | csvql --file orders.csv --table o --format json "SELECT stdin.name, o.total FROM stdin JOIN o ON stdin.id = o.user_id"
-  ```
-- Saved queries and history:
-  ```bash
-  csvql save active-users "SELECT name FROM users WHERE active = 1"
-  csvql list
-  csvql show active-users
-  csvql run active-users --file users=users.csv --format json
-  csvql --no-history --file users.csv "SELECT count(*) FROM users"
-  ```
-- Local artifacts:
-  - `.csvql` stores named queries as JSON in the current working directory.
-  - `.csvql_history` appends successful ad-hoc query metadata as JSONL (`timestamp`, `sql`, `format`, `tables`).
-  - No row values or sample data are written to `.csvql_history`.
-- Interactive session:
-  - `csvql tui` starts a deterministic line-oriented session.
-  - `csvql tui --dir DIR` lists supported `.csv`, `.tsv`, `.psv`, and `.txt` files in deterministic sorted order with normalized table names.
-  - Supported commands:
-    - `help` (print commands)
-    - `files` (re-list supported files)
-    - `use NUMBER|PATH` (select a file; relative paths prefer `--dir`)
-    - `sql SELECT ...` (set query)
-    - `format table|csv|tsv|json|markdown` (set result format)
-    - `run` (execute SQL)
-  - `schema` (inspect selected file schema)
-  - `quit` (exit)
+```bash
+csvql --file users.csv --table u --file orders.csv --table o \
+  "SELECT u.name, o.total FROM u JOIN o ON u.id = o.user_id"
+```
 
-- MCP stdio mode:
-  - `csvql mcp` starts a line-delimited JSON-RPC 2.0 server with deterministic MCP tools.
+Real paths that contain `=` still work as paths. Use `table=path` only when the left side is the table alias you want.
 
-  Example script:
-  ```bash
-  cat <<'EOF' | csvql mcp
-  {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}
-  {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-  {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"csvql_query","arguments":{"path":"users.csv","sql":"SELECT name FROM users ORDER BY id","format":"json"}}}
-  {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"csvql_schema","arguments":{"path":"users.csv","table":"users","format":"json"}}}
-  EOF
-  ```
+## Output formats
 
-## MCP mode safety notes
+| Format | Use it for |
+| --- | --- |
+| `table` | human-readable terminal output, default |
+| `json` | scripts, tools, APIs |
+| `csv` | spreadsheet or pipeline handoff |
+| `tsv` | shell-friendly delimited output |
+| `markdown` | README, issue, and report snippets |
 
-- MCP tools accept explicit file specs only; stdin sources are not supported.
-- MCP tools reject watch loops and other non-query AI/provider operations.
-- MCP mode runs queries with read-only SQL validation and does not write `.csvql` or `.csvql_history`.
-- MCP JSON-RPC errors are returned per request line; each input line gets one response line.
+Examples:
 
-- Output format examples:
-  ```bash
-  csvql --format json --file data.csv "SELECT * FROM data ORDER BY created_at DESC"
-  csvql --format csv --file data.csv "SELECT * FROM data"
-  csvql --format tsv --file data.tsv "SELECT * FROM data"
-  csvql --format markdown --file data.csv "SELECT * FROM data"
-  ```
-- Schema preview examples:
-  ```bash
-  csvql schema --file users.csv
-  csvql schema --file users.csv --sample 10
-  cat users.csv | csvql schema --format json
-  cat users.csv | csvql schema --sample 0
-  csvql schema --file users=users.csv --file orders=orders.csv --format json
-  ```
-- Human-readable schema output:
-  ```text
-  $ csvql schema --file users.csv
-  table: users
-  row_count: 3
-  delimiter: ,
-  columns:
-    - id: INTEGER
-    - name: TEXT
-    - city: TEXT
-  sample_rows:
-    - [1,"Alice","Boston"]
-    - [2,"Bob","Denver"]
-    - [3,"Carol","Boulder"]
-  ```
-- JSON schema output:
-  ```json
-  [
-    {
-      "table_name": "users",
-      "row_count": 5,
-      "delimiter": ",",
-      "columns": [
-        {
-          "name": "id",
-          "type": "INTEGER"
-        },
-        {
-          "name": "name",
-          "type": "TEXT"
-        },
-        {
-          "name": "city",
-          "type": "TEXT"
-        }
-      ],
-      "sample_rows": [
-        [1, "Alice", "Boston"],
-        [2, "Bob", "Denver"],
-        [3, "Carol", "Boulder"],
-        [4, "Dennis", "Chicago"]
-      ]
-    }
-  ]
-  ```
-- Version:
-  ```bash
-  csvql --version
-  csvql version
-  ```
+```bash
+csvql --format json --file data.csv "SELECT * FROM data ORDER BY created_at DESC"
+csvql --format csv --file data.csv "SELECT * FROM data"
+csvql --format markdown --file users.csv "SELECT name, city FROM users"
+```
 
-## Supported formats
+## Schema preview
 
-- `table` (default): terminal aligned table output (query mode) or schema summaries for `schema`
-- `csv`: CSV output
-- `tsv`: tab-separated output
-- `json`: JSON array
-- `markdown`: markdown table
+Use `schema` when you have not looked at the file in a while and want column names, inferred types, row count, delimiter, and sample rows.
 
-## Validation and local release checks
+```bash
+csvql schema --file users.csv
+csvql schema --file users.csv --sample 10
+csvql schema --file users=users.csv --file orders=orders.csv --format json
+cat users.csv | csvql schema --format json
+```
 
-From the repo root:
+Human-readable example:
 
-- `go mod tidy`
-- `gofmt -w cmd internal`
-- `go test ./...`
-- `go vet ./...`
-- `go test -race ./...`
-- `go test -cover ./...`
-- `go build -o /tmp/csvql-preprod/csvql ./cmd/csvql`
-- `git diff --check`
-- `make validate`
+```text
+$ csvql schema --file users.csv
+table: users
+row_count: 3
+delimiter: ,
+columns:
+  - id: INTEGER
+  - name: TEXT
+  - city: TEXT
+sample_rows:
+  - [1,"Alice","Boston"]
+  - [2,"Bob","Denver"]
+  - [3,"Carol","Boulder"]
+```
 
-## Limitations
+## Saved queries and history
 
-- Watch mode is command-line explicit-file-only and does not support stdin-only watch sources.
-- Watch mode uses stdlib polling with `--interval` (default `1s`) and `--once` for deterministic single execution.
-- Watch mode is deterministic and avoids writing `.csvql` or `.csvql_history`.
-- `ask` mode is opt-in via `CSVQL_AI_API_KEY` and never writes `.csvql` or `.csvql_history`.
-- AI workflows, cloud integrations, and package publishing remain out of scope.
-- Saved queries and local history are persisted only as local `.csvql` and `.csvql_history` files in the current directory.
-- `csvql tui` does not write `.csvql` or `.csvql_history`.
-- Scope is v0.1 query execution, schema preview, and output formatting.
-- Error messages are concise; stdin-only mode with no data prints a usage-oriented error.
+Save useful SQL once:
+
+```bash
+csvql save active-users "SELECT name FROM users WHERE active = 1"
+csvql list
+csvql show active-users
+csvql run active-users --file users=users.csv --format json
+```
+
+Local artifacts:
+
+- `.csvql` stores saved query definitions as JSON in the current directory.
+- `.csvql_history` stores successful ad-hoc query metadata as JSONL.
+- History records query metadata, not row values or sample data.
+- Use `--no-history` when you do not want an ad-hoc query recorded.
+
+## Interactive TUI mode
+
+`csvql tui` is a deterministic, line-oriented interactive mode. It is intentionally dependency-light and works well over SSH, logs, and agent sessions.
+
+```bash
+csvql tui --dir ./data
+```
+
+Supported commands inside the session:
+
+```text
+help                         show commands
+files                        list supported files
+use NUMBER                   select a listed file
+use PATH                     select a file by path
+sql SELECT ...               set the SQL query
+format table|csv|tsv|json|markdown
+run                          execute the current query
+schema                       inspect the selected file schema
+quit                         exit
+```
+
+TUI mode supports `.csv`, `.tsv`, `.psv`, and `.txt` files and does not write `.csvql` or `.csvql_history`.
+
+## Watch mode
+
+Watch mode reruns a query when one or more explicit files change.
+
+```bash
+csvql watch --file users.csv "SELECT count(*) FROM users"
+
+csvql watch --interval 2s --file users=users.csv --file orders=orders.csv \
+  "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
+```
+
+Use `--once` for deterministic one-shot execution through the watch path:
+
+```bash
+csvql watch --once --file users.csv "SELECT count(*) FROM users"
+```
+
+Watch mode is explicit-file-only, uses stdlib polling, and avoids writing `.csvql` or `.csvql_history`.
+
+## Ask mode: natural language to SQL
+
+`csvql ask` can turn a question into SQL and run it against local files.
+
+```bash
+CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active users in Boston"
+CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active users older than 30" --format json
+CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active users older than 30" --dry-run
+```
+
+Configuration:
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `CSVQL_AI_API_KEY` | yes | none |
+| `CSVQL_AI_ENDPOINT` | no | `https://api.openai.com/v1/chat/completions` |
+| `CSVQL_AI_MODEL` | no | `gpt-4o-mini` |
+
+Safety notes:
+
+- Ask mode sends schema context, not raw rows or sample rows.
+- Generated SQL must be a single read-only `SELECT` or `WITH` query.
+- Ask mode does not write `.csvql` or `.csvql_history`.
+
+## MCP mode: csvql as an agent tool
+
+`csvql mcp` starts a line-delimited JSON-RPC 2.0 server over stdio. It exposes two deterministic tools:
+
+- `csvql_schema`: inspect file schema.
+- `csvql_query`: run a read-only SQL query against explicit file specs.
+
+Example:
+
+```bash
+cat <<'EOF' | csvql mcp
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"csvql_query","arguments":{"path":"users.csv","sql":"SELECT name FROM users ORDER BY id","format":"json"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"csvql_schema","arguments":{"path":"users.csv","table":"users","format":"json"}}}
+EOF
+```
+
+MCP mode accepts explicit file specs only, rejects non-query provider/watch operations, uses read-only SQL validation, and does not write `.csvql` or `.csvql_history`.
+
+## Stdin examples
+
+```bash
+cat users.csv | csvql "SELECT count(*) FROM stdin"
+
+cat users.csv | csvql --file orders.csv --table o --format json \
+  "SELECT stdin.name, o.total FROM stdin JOIN o ON stdin.id = o.user_id"
+```
+
+## Development
+
+Run the full local validation ladder:
+
+```bash
+make validate
+```
+
+Equivalent expanded commands:
+
+```bash
+go mod tidy
+gofmt -w cmd internal
+go test ./...
+go vet ./...
+go test -race ./...
+go test -cover ./...
+go build -o /tmp/csvql-preprod/csvql ./cmd/csvql
+git diff --check
+```
+
+## Current scope
+
+`csvql` v0.1 focuses on local, deterministic CSV querying:
+
+- SQL query execution over delimited local files and stdin.
+- Multi-file joins with explicit table naming.
+- Schema preview.
+- Saved query and local history helpers.
+- Watch, TUI, ask, and MCP modes.
+
+Not yet in scope:
+
+- Package manager releases.
+- Long-running database servers.
+- Cloud storage connectors.
+- DuckDB-specific extensions.
 
 ## License
 
-Licensed under the MIT License. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,18 @@
+# local csvql artifacts
+.csvql
+.csvql_history
+
+# build outputs
+csvql
+/csvql
+*.exe
+*.test
+
+# coverage/profiling
+coverage.out
+*.prof
+
+# editor/OS noise
+.DS_Store
+.vscode/
+.idea/
