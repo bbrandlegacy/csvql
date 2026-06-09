@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,49 @@ import (
 const testVersion = "0.1.0"
 
 var cliBinary string
+
+type testMCPResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *testMCPError   `json:"error"`
+}
+
+type testMCPError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type testMCPToolsResult struct {
+	Tools []struct {
+		Name string `json:"name"`
+	} `json:"tools"`
+}
+
+type testMCPInitializeResult struct {
+	ProtocolVersion string `json:"protocolVersion"`
+}
+
+type testMCPCallResult struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+type testMCPSchemaSummary struct {
+	TableName  string  `json:"table_name"`
+	SampleRows [][]any `json:"sample_rows"`
+}
+
+func parseMCPResponse(t *testing.T, raw string) testMCPResponse {
+	t.Helper()
+	var response testMCPResponse
+	if err := json.Unmarshal([]byte(raw), &response); err != nil {
+		t.Fatalf("decode MCP response: %v", err)
+	}
+	return response
+}
 
 func TestMain(m *testing.M) {
 	buildDir, err := os.MkdirTemp("", "csvql-integration")
@@ -384,6 +428,167 @@ func TestCLIAskRejectsUnsafeGeneratedSQL(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(stderr), "disallowed") && !strings.Contains(strings.ToLower(stderr), "only select") {
 		t.Fatalf("expected unsafe SQL validation error, got: %s", stderr)
+	}
+}
+
+func TestCLIMCPInitializeAndToolsList(t *testing.T) {
+	tmp := t.TempDir()
+	_ = writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+	}, "\n")
+
+	output, stderr, err := runCLITestInDir(t, tmp, []string{"mcp"}, input)
+	if err != nil {
+		t.Fatalf("mcp command failed: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("expected no stderr, got: %q", stderr)
+	}
+
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(lines))
+	}
+
+	initResponse := parseMCPResponse(t, lines[0])
+	if initResponse.Error != nil {
+		t.Fatalf("initialize returned error: %#v", initResponse.Error)
+	}
+	var initialize testMCPInitializeResult
+	if err := json.Unmarshal(initResponse.Result, &initialize); err != nil {
+		t.Fatalf("decode initialize result: %v", err)
+	}
+	if initialize.ProtocolVersion == "" {
+		t.Fatalf("missing protocol version: %#v", initialize)
+	}
+
+	toolsResponse := parseMCPResponse(t, lines[1])
+	if toolsResponse.Error != nil {
+		t.Fatalf("tools/list returned error: %#v", toolsResponse.Error)
+	}
+	var tools testMCPToolsResult
+	if err := json.Unmarshal(toolsResponse.Result, &tools); err != nil {
+		t.Fatalf("decode tools/list result: %v", err)
+	}
+	if len(tools.Tools) != 2 {
+		t.Fatalf("expected 2 tools, got %d", len(tools.Tools))
+	}
+}
+
+func TestCLIMCPToolSchemaNoSamplesByDefault(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name,score
+1,Alice,34
+2,Bob,28
+3,Carol,42
+`)
+
+	input := fmt.Sprintf(`{"jsonrpc":"2.0","id":"schema","method":"tools/call","params":{"name":"csvql_schema","arguments":{"path":%q,"table":"users","format":"json"}}}`, usersPath)
+
+	output, _, err := runCLITestInDir(t, tmp, []string{"mcp"}, input+"\n")
+	if err != nil {
+		t.Fatalf("mcp schema tool failed: %v", err)
+	}
+
+	line := strings.TrimSpace(output)
+	response := parseMCPResponse(t, line)
+	if response.Error != nil {
+		t.Fatalf("schema tool returned error: %#v", response.Error)
+	}
+	var call testMCPCallResult
+	if err := json.Unmarshal(response.Result, &call); err != nil {
+		t.Fatalf("decode schema call result: %v", err)
+	}
+	if len(call.Content) == 0 {
+		t.Fatal("expected schema tool content")
+	}
+
+	var summaries []testMCPSchemaSummary
+	if err := json.Unmarshal([]byte(call.Content[0].Text), &summaries); err != nil {
+		t.Fatalf("decode schema payload: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("expected 1 schema summary, got %d", len(summaries))
+	}
+	if len(summaries[0].SampleRows) != 0 {
+		t.Fatalf("expected schema default sample rows 0, got %d", len(summaries[0].SampleRows))
+	}
+}
+
+func TestCLIMCPToolQueryAndUnsafeValidation(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+3,Carol
+`)
+
+	query := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"csvql_query","arguments":{"path":%q,"sql":"SELECT name FROM users ORDER BY name","format":"json"}}}`, usersPath)
+	output, _, err := runCLITestInDir(t, tmp, []string{"mcp"}, query+"\n")
+	if err != nil {
+		t.Fatalf("mcp query tool failed: %v", err)
+	}
+	response := parseMCPResponse(t, strings.TrimSpace(output))
+	if response.Error != nil {
+		t.Fatalf("query tool returned error: %#v", response.Error)
+	}
+	var call testMCPCallResult
+	if err := json.Unmarshal(response.Result, &call); err != nil {
+		t.Fatalf("decode query call result: %v", err)
+	}
+	if len(call.Content) == 0 {
+		t.Fatalf("expected query content")
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(call.Content[0].Text), &rows); err != nil {
+		t.Fatalf("decode query result rows: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rows))
+	}
+
+	unsafe := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"csvql_query","arguments":{"path":%q,"sql":"DROP TABLE users;"}}}`, usersPath)
+	unsafeOutput, _, err := runCLITestInDir(t, tmp, []string{"mcp"}, unsafe+"\n")
+	if err != nil {
+		t.Fatalf("mcp unsafe query tool call failed: %v", err)
+	}
+	unsafeResponse := parseMCPResponse(t, strings.TrimSpace(unsafeOutput))
+	if unsafeResponse.Error == nil {
+		t.Fatal("expected unsafe query error response")
+	}
+	if !strings.Contains(strings.ToLower(unsafeResponse.Error.Message), "disallowed") && !strings.Contains(strings.ToLower(unsafeResponse.Error.Message), "only select") {
+		t.Fatalf("expected unsafe SQL error message, got: %q", unsafeResponse.Error.Message)
+	}
+}
+
+func TestCLIMCPNoPersistence(t *testing.T) {
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+
+	query := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"csvql_query","arguments":{"path":%q,"sql":"SELECT * FROM users ORDER BY id","format":"json"}}}`, usersPath)
+	_, _, err := runCLITestInDir(t, tmp, []string{"mcp"}, query+"\n")
+	if err != nil {
+		t.Fatalf("mcp query tool failed: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql")); err == nil {
+		t.Fatalf("expected MCP to avoid creating %s", filepath.Join(".", ".csvql"))
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected %s stat error: %v", filepath.Join(".", ".csvql"), err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql_history")); err == nil {
+		t.Fatalf("expected MCP to avoid creating %s", filepath.Join(".", ".csvql_history"))
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected %s stat error: %v", filepath.Join(".", ".csvql_history"), err)
 	}
 }
 

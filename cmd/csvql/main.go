@@ -30,11 +30,87 @@ const (
 	watchSeparator    = "---- watch update ----"
 	defaultAIModel    = "gpt-4o-mini"
 	defaultAIEndpoint = "https://api.openai.com/v1/chat/completions"
+	mcpProtocolName   = "2024-11-05"
 )
 
 const tuiDefaultFormat = "table"
 
 var errTUIQuit = errors.New("quit")
+
+const (
+	mcpCodeParseError       = -32700
+	mcpCodeInvalidRequest   = -32600
+	mcpCodeMethodNotFound   = -32601
+	mcpCodeInvalidParams    = -32602
+	mcpCodeInternalError    = -32603
+	mcpCodeToolExecutionErr = -32000
+)
+
+type mcpJSONRPCRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type mcpJSONRPCResponse struct {
+	JSONRPC string           `json:"jsonrpc"`
+	ID      json.RawMessage  `json:"id"`
+	Result  any              `json:"result,omitempty"`
+	Error   *mcpJSONRPCError `json:"error,omitempty"`
+}
+
+type mcpJSONRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type mcpToolDescription struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+type mcpToolsListResult struct {
+	Tools []mcpToolDescription `json:"tools"`
+}
+
+type mcpCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type mcpCallResult struct {
+	Content []mcpTextContent `json:"content"`
+}
+
+type mcpTextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpSchemaArgs struct {
+	Files  []string `json:"files"`
+	Path   string   `json:"path"`
+	Table  string   `json:"table"`
+	Sample int      `json:"sample"`
+	Format string   `json:"format"`
+}
+
+type mcpQueryArgs struct {
+	Files  []string `json:"files"`
+	Path   string   `json:"path"`
+	Table  string   `json:"table"`
+	SQL    string   `json:"sql"`
+	Query  string   `json:"query"`
+	Format string   `json:"format"`
+}
+
+type mcpInitializationResult struct {
+	ProtocolVersion string                    `json:"protocolVersion"`
+	Capabilities    map[string]map[string]any `json:"capabilities"`
+	ServerInfo      map[string]string         `json:"serverInfo"`
+}
 
 func main() {
 	if err := execute(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -109,6 +185,20 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return fmt.Errorf("invalid tui flag(s): %s; usage: csvql tui [--dir DIR]", strings.Join(invalidTUIFlags, ", "))
 		}
 		return runTUI(ctx, stdin, stdout, stderr, *browseDir)
+	}
+
+	if strings.EqualFold(strings.TrimSpace(commandArg), "mcp") {
+		if len(flagArgs) != 0 {
+			return fmt.Errorf("invalid mcp syntax: csvql mcp\n\n%s", usage())
+		}
+		mcpFlags := []string{}
+		flagSet.Visit(func(f *flag.Flag) {
+			mcpFlags = append(mcpFlags, "--"+f.Name)
+		})
+		if len(mcpFlags) > 0 {
+			return fmt.Errorf("invalid mcp flag(s): %s; usage: csvql mcp\n\n%s", strings.Join(mcpFlags, ", "), usage())
+		}
+		return runMCP(ctx, stdin, stdout)
 	}
 
 	usedDirFlag := false
@@ -280,6 +370,269 @@ func runAsk(ctx context.Context, question string, filePaths repeatedValue, table
 	}
 
 	return runQuery(ctx, sql, filePaths, tableNames, bytes.NewReader(nil), stdout, format, false)
+}
+
+func runMCP(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
+	scanner := bufio.NewScanner(stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		response := processMCPLine(ctx, line)
+		if _, err := fmt.Fprintln(stdout, response); err != nil {
+			return err
+		}
+	}
+
+	return scanner.Err()
+}
+
+func processMCPLine(ctx context.Context, raw string) string {
+	requestID := json.RawMessage("null")
+	if raw == "" {
+		return encodeMCPErrorResponse(requestID, mcpCodeParseError, "empty line")
+	}
+
+	var request mcpJSONRPCRequest
+	if err := json.Unmarshal([]byte(raw), &request); err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeParseError, "invalid JSON-RPC request")
+	}
+	if request.JSONRPC != "2.0" {
+		return encodeMCPErrorResponse(request.ID, mcpCodeInvalidRequest, "jsonrpc must be 2.0")
+	}
+	if strings.TrimSpace(request.Method) == "" {
+		return encodeMCPErrorResponse(request.ID, mcpCodeInvalidRequest, "missing method")
+	}
+	if len(request.ID) > 0 {
+		requestID = request.ID
+	}
+
+	switch request.Method {
+	case "initialize":
+		return encodeMCPResult(requestID, mcpHandleInitialize(request.Params))
+	case "tools/list":
+		result := mcpToolsListResult{Tools: buildMCPToolList()}
+		return encodeMCPResult(requestID, result)
+	case "tools/call":
+		return handleMCPToolCall(ctx, requestID, request.Params)
+	default:
+		return encodeMCPErrorResponse(requestID, mcpCodeMethodNotFound, fmt.Sprintf("unknown method %q", request.Method))
+	}
+}
+
+func encodeMCPResult(id json.RawMessage, result any) string {
+	resp := mcpJSONRPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  result,
+	}
+	if len(resp.ID) == 0 {
+		resp.ID = json.RawMessage("null")
+	}
+
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		return encodeMCPErrorResponse(resp.ID, mcpCodeInternalError, "failed to encode response")
+	}
+	return string(encoded)
+}
+
+func encodeMCPErrorResponse(id json.RawMessage, code int, message string) string {
+	resp := mcpJSONRPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &mcpJSONRPCError{
+			Code:    code,
+			Message: message,
+		},
+	}
+	if len(resp.ID) == 0 {
+		resp.ID = json.RawMessage("null")
+	}
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		return `{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"failed to encode error"}}`
+	}
+	return string(encoded)
+}
+
+func mcpHandleInitialize(params json.RawMessage) mcpInitializationResult {
+	_ = params
+	return mcpInitializationResult{
+		ProtocolVersion: mcpProtocolName,
+		Capabilities: map[string]map[string]any{
+			"tools": {
+				"listChanged": false,
+			},
+		},
+		ServerInfo: map[string]string{
+			"name":    "csvql",
+			"version": version,
+		},
+	}
+}
+
+func buildMCPToolList() []mcpToolDescription {
+	return []mcpToolDescription{
+		{
+			Name:        "csvql_schema",
+			Description: "Inspect local CSV/TSV files and return schema metadata for explicit file specs.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"files": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+					"path":   map[string]any{"type": "string"},
+					"table":  map[string]any{"type": "string"},
+					"sample": map[string]any{"type": "integer", "minimum": 0},
+					"format": map[string]any{"type": "string", "enum": []string{"table", "json", "csv", "tsv", "markdown"}},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "csvql_query",
+			Description: "Execute a single read-only SELECT/WITH SQL statement against explicit local file specs.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"files": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+					"path":   map[string]any{"type": "string"},
+					"table":  map[string]any{"type": "string"},
+					"sql":    map[string]any{"type": "string"},
+					"query":  map[string]any{"type": "string"},
+					"format": map[string]any{"type": "string", "enum": []string{"table", "csv", "tsv", "json", "markdown"}},
+				},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+func handleMCPToolCall(ctx context.Context, requestID json.RawMessage, rawParams json.RawMessage) string {
+	var params mcpCallParams
+	if err := json.Unmarshal(rawParams, &params); err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, "invalid tools/call params")
+	}
+	params.Name = strings.TrimSpace(params.Name)
+	if params.Name == "" {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, "tools/call requires name")
+	}
+
+	switch params.Name {
+	case "csvql_schema":
+		return runMCPToolSchema(ctx, requestID, params.Arguments)
+	case "csvql_query":
+		return runMCPToolQuery(ctx, requestID, params.Arguments)
+	default:
+		return encodeMCPErrorResponse(requestID, mcpCodeMethodNotFound, fmt.Sprintf("unknown tool %q", params.Name))
+	}
+}
+
+func runMCPToolSchema(ctx context.Context, requestID json.RawMessage, rawArgs json.RawMessage) string {
+	var args mcpSchemaArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, "invalid csvql_schema arguments")
+	}
+
+	fileValues, tableNames, err := resolveMCPFileInputs(args.Path, args.Table, args.Files)
+	if err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, err.Error())
+	}
+
+	sources, tables, err := resolveSources(fileValues, tableNames, bytes.NewReader(nil))
+	if err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeToolExecutionErr, err.Error())
+	}
+
+	format := strings.ToLower(strings.TrimSpace(args.Format))
+	if format == "" {
+		format = "json"
+	}
+
+	summaries, err := buildSchemaSummaries(sources, tables, args.Sample)
+	if err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeToolExecutionErr, err.Error())
+	}
+
+	if args.Sample == 0 {
+		for idx := range summaries {
+			summaries[idx].SampleRows = nil
+		}
+	}
+
+	var output strings.Builder
+	if err := renderSchemaOutput(summaries, format, &output); err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeToolExecutionErr, err.Error())
+	}
+
+	_ = ctx
+	response := mcpCallResult{Content: []mcpTextContent{{Type: "text", Text: output.String()}}}
+	return encodeMCPResult(requestID, response)
+}
+
+func runMCPToolQuery(ctx context.Context, requestID json.RawMessage, rawArgs json.RawMessage) string {
+	var args mcpQueryArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, "invalid csvql_query arguments")
+	}
+
+	fileValues, tableNames, err := resolveMCPFileInputs(args.Path, args.Table, args.Files)
+	if err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, err.Error())
+	}
+
+	sql := strings.TrimSpace(args.SQL)
+	if sql == "" {
+		sql = strings.TrimSpace(args.Query)
+	}
+	if sql == "" {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, "csvql_query requires sql")
+	}
+
+	query, err := validateGeneratedSQL(sql)
+	if err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeInvalidParams, err.Error())
+	}
+
+	format := strings.ToLower(strings.TrimSpace(args.Format))
+	if format == "" {
+		format = "table"
+	}
+
+	var output strings.Builder
+	if err := runQuery(ctx, query, fileValues, tableNames, bytes.NewReader(nil), &output, format, false); err != nil {
+		return encodeMCPErrorResponse(requestID, mcpCodeToolExecutionErr, err.Error())
+	}
+
+	response := mcpCallResult{Content: []mcpTextContent{{Type: "text", Text: output.String()}}}
+	return encodeMCPResult(requestID, response)
+}
+
+func resolveMCPFileInputs(path, table string, files []string) (repeatedValue, repeatedValue, error) {
+	fileValues := make(repeatedValue, 0, len(files)+1)
+	if strings.TrimSpace(path) != "" {
+		fileValues = append(fileValues, strings.TrimSpace(path))
+	}
+	fileValues = append(fileValues, files...)
+	if len(fileValues) == 0 {
+		return nil, nil, fmt.Errorf("MCP tools require explicit file specs; stdin is not supported")
+	}
+
+	tableNames := make(repeatedValue, 0, 1)
+	if table != "" {
+		if strings.TrimSpace(path) == "" {
+			return nil, nil, fmt.Errorf("table requires path")
+		}
+		tableNames = append(tableNames, table)
+	}
+
+	return fileValues, tableNames, nil
 }
 
 func newAIClient() (*chatCompletionClient, error) {
@@ -1492,6 +1845,7 @@ func usage() string {
   csvql show NAME
   csvql run NAME [--file path] [--file table=path] [--table name]...
   csvql schema [--file path] [--file table=path] [--table name]...
+  csvql mcp
   csvql tui [--dir DIR]
 
 Examples:
@@ -1504,6 +1858,11 @@ Examples:
   csvql schema --file users.csv
   csvql schema --file users.csv --sample 3
   cat users.csv | csvql schema --format json
+  cat <<'EOF' | csvql mcp
+  {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+  {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+  {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"csvql_query","arguments":{"path":"users.csv","sql":"SELECT * FROM users LIMIT 10"}}}
+  EOF
   CSVQL_AI_API_KEY=... csvql ask --file users.csv --question "active user names"
 `)
 }

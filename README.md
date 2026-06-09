@@ -32,6 +32,7 @@ csvql list
 csvql show NAME
 csvql run NAME [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown]
 csvql tui [--dir DIR]
+csvql mcp
 ```
 
 `csvql` supports:
@@ -41,6 +42,7 @@ csvql tui [--dir DIR]
 - Optional explicit table names with repeated `--table`.
 - Reading from `stdin` when no `--file` is required.
 - `ask` mode with local schema prompting for SQL generation.
+- `mcp` mode for MCP clients over stdio JSON-RPC (`initialize`, `tools/list`, `tools/call`).
 
 ## Table naming
 
@@ -118,8 +120,28 @@ The table name is normalized to SQL-safe lowercase identifiers.
     - `sql SELECT ...` (set query)
     - `format table|csv|tsv|json|markdown` (set result format)
     - `run` (execute SQL)
-    - `schema` (inspect selected file schema)
-    - `quit` (exit)
+  - `schema` (inspect selected file schema)
+  - `quit` (exit)
+
+- MCP stdio mode:
+  - `csvql mcp` starts a line-delimited JSON-RPC 2.0 server with deterministic MCP tools.
+
+  Example script:
+  ```bash
+  cat <<'EOF' | csvql mcp
+  {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}
+  {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+  {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"csvql_query","arguments":{"path":"users.csv","sql":"SELECT name FROM users ORDER BY id","format":"json"}}}
+  {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"csvql_schema","arguments":{"path":"users.csv","table":"users","format":"json"}}}
+  EOF
+  ```
+
+## MCP mode safety notes
+
+- MCP tools accept explicit file specs only; stdin sources are not supported.
+- MCP tools reject watch loops and other non-query AI/provider operations.
+- MCP mode runs queries with read-only SQL validation and does not write `.csvql` or `.csvql_history`.
+- MCP JSON-RPC errors are returned per request line; each input line gets one response line.
 
 - Output format examples:
   ```bash
