@@ -2,6 +2,12 @@
 .csvql
 .csvql_history
 
+# local BMAD / agent workflow state (kept off the public repo)
+.agents/
+_bmad/
+_bmad-output/
+docs/ABUN_ENGINEERING_HANDOFF.md
+
 # build outputs
 csvql
 /csvql
