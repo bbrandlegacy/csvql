@@ -49,7 +49,13 @@ csvql \
 
 ## Install
 
-### From source
+### Latest tagged release
+
+```bash
+go install github.com/bbrandlegacy/csvql/cmd/csvql@v0.1.0
+```
+
+### Development build from main
 
 ```bash
 go install github.com/bbrandlegacy/csvql/cmd/csvql@main
@@ -64,10 +70,10 @@ go build -o csvql ./cmd/csvql
 ./csvql --version
 ```
 
-Tagged release installs will use this shape once a release tag exists:
+After v0.1.0, install the latest tagged release with:
 
 ```bash
-go install github.com/bbrandlegacy/csvql/cmd/csvql@vX.Y.Z
+go install github.com/bbrandlegacy/csvql/cmd/csvql@latest
 ```
 
 ## Five-minute tour
