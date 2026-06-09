@@ -141,6 +141,16 @@ func TestCLIVersion(t *testing.T) {
 	}
 }
 
+func TestCLIFlagVersion(t *testing.T) {
+	output, _, err := runCLITest(t, []string{"--version"}, "")
+	if err != nil {
+		t.Fatalf("--version command failed: %v", err)
+	}
+	if strings.TrimSpace(output) != "csvql "+testVersion {
+		t.Fatalf("unexpected --version output: %q", output)
+	}
+}
+
 func TestCLIMultiFileJoinImplicitTables(t *testing.T) {
 	users := `id,name
 1,Alice

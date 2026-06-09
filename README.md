@@ -1,15 +1,24 @@
 # csvql
 
-`csvql` is a tiny Go CLI that loads CSV/TSV/pipe/semicolon-delimited files (and stdin streams) into an in-memory SQLite database so you can run SQL directly from the terminal.
+`csvql` is a small Go CLI that loads local delimited files (CSV/TSV/pipe/semicolon) into an in-memory SQL database so you can run SQL directly from your shell.
 
-## Install / Build
+Current release tag: **not yet published**
 
-```bash
-go install github.com/bbrandlegacy/csvql/cmd/csvql@latest
-# or
+## Install and build
 
-go build -o csvql ./cmd/csvql
-```
+- Install from source:
+  ```bash
+  go install github.com/bbrandlegacy/csvql/cmd/csvql@main
+  ```
+- To install from a tagged release, use `go install github.com/bbrandlegacy/csvql/cmd/csvql@vX.Y.Z` after a tag is created.
+- Build locally:
+  ```bash
+  go build -o csvql ./cmd/csvql
+  ```
+- Run from source while developing:
+  ```bash
+  go run ./cmd/csvql "SELECT * FROM data" --file data.csv
+  ```
 
 ## Usage
 
@@ -17,36 +26,93 @@ go build -o csvql ./cmd/csvql
 csvql [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] "SQL_QUERY"
 ```
 
-Use `--file` to load local files, optionally with `table=path` to set table names inline, or pipe data into stdin.
+`csvql` supports:
+- Single-file query with `--file` and automatic table naming.
+- Multiple `--file` values in one invocation for joins.
+- Inline table names using `--file table=path`.
+- Optional explicit table names with repeated `--table`.
+- Reading from `stdin` when no `--file` is required.
 
-## MVP examples
+## Table naming
 
-```bash
-csvql --file data.csv "SELECT * FROM data WHERE age > 30"
-csvql --file users.csv --file orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
-csvql --file users.csv --table u --file orders.csv --table o "SELECT u.name, o.total FROM u JOIN o ON u.id = o.user_id"
-csvql --file u=users.csv --file o=orders.csv "SELECT u.name, o.total FROM u JOIN o ON u.id = o.user_id"
-cat users.csv | csvql "SELECT count(*) AS count FROM stdin"
-printf 'name\tage\nAlice\t31\nBob\t29\n' | csvql --format tsv "SELECT * FROM stdin WHERE age > 30"
-cat orders.tsv | csvql --format json "SELECT status, sum(total) FROM stdin GROUP BY status"
-cat users.csv | csvql --file orders.csv "SELECT stdin.name, orders.total FROM stdin JOIN orders ON stdin.id = orders.user_id"
-csvql --format markdown --file data.csv "SELECT * FROM data ORDER BY created_at DESC LIMIT 5"
-csvql --version
-```
+- `--file data.csv` registers as `data`.
+- `--file orders.tsv` registers as `orders`.
+- `--file table=path.csv` registers as `table`.
+- `stdin` is used for piped data unless `--table NAME` is provided for stdin.
 
-## Supported output formats
+The table name is normalized to SQL-safe lowercase identifiers.
 
-- `table` (default): aligned terminal table
+## Query examples
+
+- Single file:
+  ```bash
+  csvql --file data.csv "SELECT name, age FROM data WHERE age > 30"
+  ```
+- Query with SQL before flags:
+  ```bash
+  csvql "SELECT name FROM data WHERE age > 30" --file data.csv
+  ```
+- Multi-file join:
+  ```bash
+  csvql --file users.csv --file orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
+  ```
+- Explicit joined aliases:
+  ```bash
+  csvql --file users.csv --table u --file orders.csv --table o "SELECT u.name, o.total FROM u JOIN o ON u.id = o.user_id"
+  ```
+- Inline `table=path` syntax:
+  ```bash
+  csvql --file users=users.csv --file orders=orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
+  ```
+- stdin only:
+  ```bash
+  cat users.csv | csvql "SELECT count(*) FROM stdin"
+  ```
+- stdin + file join:
+  ```bash
+  cat users.csv | csvql --file orders.csv --table o --format json "SELECT stdin.name, o.total FROM stdin JOIN o ON stdin.id = o.user_id"
+  ```
+- Output format examples:
+  ```bash
+  csvql --format json --file data.csv "SELECT * FROM data ORDER BY created_at DESC"
+  csvql --format csv --file data.csv "SELECT * FROM data"
+  csvql --format tsv --file data.tsv "SELECT * FROM data"
+  csvql --format markdown --file data.csv "SELECT * FROM data"
+  ```
+- Version:
+  ```bash
+  csvql --version
+  csvql version
+  ```
+
+## Supported formats
+
+- `table` (default): terminal aligned table output
 - `csv`: CSV output
 - `tsv`: tab-separated output
-- `json`: JSON array of objects
+- `json`: JSON array
 - `markdown`: markdown table
 
-## Error behavior
+## Validation and local release checks
 
-- `csvql` exits non-zero with concise errors when required input is missing.
-- `--version` prints the binary version.
+From the repo root:
 
-```bash
-csvql --version
-```
+- `go mod tidy`
+- `gofmt -w cmd internal`
+- `go test ./...`
+- `go vet ./...`
+- `go test -race ./...`
+- `go test -cover ./...`
+- `go build -o /tmp/csvql-preprod/csvql ./cmd/csvql`
+- `git diff --check`
+- `make validate`
+
+## Limitations
+
+- No TUI, watch mode, AI workflows, cloud integrations, or package publishing.
+- Scope is v0.1 query execution and formatting only.
+- Error messages are concise; stdin-only mode with no data prints a usage-oriented error.
+
+## License
+
+Licensed under the MIT License. See [LICENSE](LICENSE).
