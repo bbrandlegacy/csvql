@@ -24,6 +24,7 @@ Current release tag: **not yet published**
 
 ```bash
 csvql [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--no-history] "SQL_QUERY"
+csvql watch [--file path | --file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--interval 1s] [--once] "SQL_QUERY"
 csvql schema [--file path | --file table=path] [--table name]... [--sample N] [--format table|json]
 csvql save NAME "SQL_QUERY"
 csvql list
@@ -69,6 +70,11 @@ The table name is normalized to SQL-safe lowercase identifiers.
 - Inline `table=path` syntax:
   ```bash
   csvql --file users=users.csv --file orders=orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
+  ```
+- Watch mode:
+  ```bash
+  csvql watch --file users.csv "SELECT count(*) FROM users"
+  csvql watch --interval 2s --once --file users=users.csv --file orders=orders.csv "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id"
   ```
 - stdin only:
   ```bash
@@ -193,7 +199,10 @@ From the repo root:
 
 ## Limitations
 
-- No watch mode, AI workflows, cloud integrations, or package publishing.
+- Watch mode is command-line explicit-file-only and does not support stdin-only watch sources.
+- Watch mode uses stdlib polling with `--interval` (default `1s`) and `--once` for deterministic single execution.
+- Watch mode is deterministic and avoids writing `.csvql` or `.csvql_history`.
+- AI workflows, cloud integrations, and package publishing remain out of scope.
 - Saved queries and local history are persisted only as local `.csvql` and `.csvql_history` files in the current directory.
 - `csvql tui` does not write `.csvql` or `.csvql_history`.
 - Scope is v0.1 query execution, schema preview, and output formatting.

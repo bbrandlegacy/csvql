@@ -25,6 +25,7 @@ const (
 	version          = "0.1.0"
 	savedQueriesFile = ".csvql"
 	historyFile      = ".csvql_history"
+	watchSeparator   = "---- watch update ----"
 )
 
 const tuiDefaultFormat = "table"
@@ -52,6 +53,10 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	sampleLimit := flagSet.Int("sample", 5, "Number of sample rows for schema output; 0 suppresses samples")
 	showVersion := flagSet.Bool("version", false, "Print version and exit")
 	noHistory := flagSet.Bool("no-history", false, "Disable writing query history for ad-hoc query execution")
+	interval := &durationFlag{value: time.Second}
+	once := &boolFlag{}
+	flagSet.Var(interval, "interval", "Polling interval for watch mode; must be a positive duration such as 500ms or 2s")
+	flagSet.Var(once, "once", "Run watch query exactly once and exit")
 
 	parseArgs := args
 	commandArg := ""
@@ -128,6 +133,17 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	command := strings.ToLower(strings.TrimSpace(commandArg))
 
+	if command != "watch" && (interval.set || once.set) {
+		invalid := []string{}
+		if interval.set {
+			invalid = append(invalid, "--interval")
+		}
+		if once.set {
+			invalid = append(invalid, "--once")
+		}
+		return fmt.Errorf("invalid watch flag(s): %s; usage: csvql watch [--file ...] [--table ...] [--format ...] [--interval DURATION] [--once] \"SQL_QUERY\"\n\n%s", strings.Join(invalid, ", "), usage())
+	}
+
 	if command == "version" && len(flagArgs) == 0 {
 		fmt.Fprintf(stdout, "csvql %s\n", version)
 		return nil
@@ -182,6 +198,14 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return err
 		}
 		return runQuery(ctx, query, filePaths, tableNames, stdin, stdout, *format, false)
+	case "watch":
+		if len(filePaths) == 0 {
+			return fmt.Errorf("watch mode requires --file; stdin-only watching is not supported\n\n%s", usage())
+		}
+		if len(flagArgs) != 1 {
+			return fmt.Errorf("invalid watch syntax: csvql watch [--file ...] [--table ...] [--format ...] [--interval DURATION] [--once] \"SQL_QUERY\"\n\n%s", usage())
+		}
+		return runWatch(ctx, flagArgs[0], filePaths, tableNames, stdout, *format, interval.value, once.value)
 	}
 
 	if len(flagArgs) != 0 {
@@ -194,6 +218,56 @@ func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	recordHistory := !*noHistory
 	return runQuery(ctx, commandArg, filePaths, tableNames, stdin, stdout, *format, recordHistory)
+}
+
+func runWatch(ctx context.Context, query string, filePaths repeatedValue, tableNames repeatedValue, stdout io.Writer, format string, interval time.Duration, once bool) error {
+	if interval <= 0 {
+		return fmt.Errorf("interval must be > 0")
+	}
+
+	fileSpecs, remainingTables, err := resolveFileTableNames(filePaths, tableNames)
+	if err != nil {
+		return err
+	}
+	if len(fileSpecs) == 0 {
+		return fmt.Errorf("watch mode requires --file; stdin-only watching is not supported")
+	}
+	if len(remainingTables) > 0 {
+		return fmt.Errorf("too many --table values: %d", len(remainingTables))
+	}
+
+	signatures, err := resolveWatchSignatures(fileSpecs)
+	if err != nil {
+		return err
+	}
+
+	if err := runQuery(ctx, query, filePaths, tableNames, bytes.NewReader(nil), stdout, format, false); err != nil {
+		return err
+	}
+	if once {
+		return nil
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		<-ticker.C
+		nextSignatures, err := resolveWatchSignatures(fileSpecs)
+		if err != nil {
+			return err
+		}
+		if watchSignaturesEqual(signatures, nextSignatures) {
+			continue
+		}
+		if _, err := fmt.Fprintln(stdout, watchSeparator); err != nil {
+			return err
+		}
+		if err := runQuery(ctx, query, filePaths, tableNames, bytes.NewReader(nil), stdout, format, false); err != nil {
+			return err
+		}
+		signatures = nextSignatures
+	}
 }
 
 func runQuery(ctx context.Context, query string, filePaths repeatedValue, tableNames repeatedValue, stdin io.Reader, stdout io.Writer, format string, recordHistory bool) error {
@@ -841,6 +915,87 @@ func (r *repeatedValue) Set(value string) error {
 	return nil
 }
 
+type boolFlag struct {
+	value bool
+	set   bool
+}
+
+func (b *boolFlag) IsBoolFlag() bool {
+	return true
+}
+
+func (b *boolFlag) String() string {
+	return strconv.FormatBool(b.value)
+}
+
+func (b *boolFlag) Set(raw string) error {
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fmt.Errorf("invalid boolean value for --once: %w", err)
+	}
+	b.value = parsed
+	b.set = true
+	return nil
+}
+
+type durationFlag struct {
+	value time.Duration
+	set   bool
+}
+
+func (d *durationFlag) String() string {
+	return d.value.String()
+}
+
+func (d *durationFlag) Set(raw string) error {
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("invalid --interval value: %w", err)
+	}
+	if parsed <= 0 {
+		return fmt.Errorf("interval must be > 0")
+	}
+	d.value = parsed
+	d.set = true
+	return nil
+}
+
+type watchFileSignature struct {
+	size    int64
+	modNano int64
+}
+
+func resolveWatchSignatures(fileSpecs []resolvedFile) (map[string]watchFileSignature, error) {
+	signatures := make(map[string]watchFileSignature, len(fileSpecs))
+	for _, spec := range fileSpecs {
+		info, err := os.Stat(spec.Path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to stat --file %q: %w", spec.Path, err)
+		}
+		signatures[spec.Path] = watchFileSignature{
+			size:    info.Size(),
+			modNano: info.ModTime().UnixNano(),
+		}
+	}
+	return signatures, nil
+}
+
+func watchSignaturesEqual(first, second map[string]watchFileSignature) bool {
+	if len(first) != len(second) {
+		return false
+	}
+	for path, left := range first {
+		right, ok := second[path]
+		if !ok {
+			return false
+		}
+		if right.size != left.size || right.modNano != left.modNano {
+			return false
+		}
+	}
+	return true
+}
+
 type resolvedFile struct {
 	Path  string
 	Table string
@@ -1090,6 +1245,7 @@ func renderSchemaTable(summaries []schemaSummary, w io.Writer) error {
 func usage() string {
 	return strings.TrimSpace(`Usage:
   csvql [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--no-history] "SQL_QUERY"
+  csvql watch [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown] [--interval 1s] [--once] "SQL_QUERY"
   csvql save NAME "SQL_QUERY"
   csvql list
   csvql show NAME

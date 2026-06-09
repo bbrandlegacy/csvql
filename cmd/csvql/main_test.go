@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -51,6 +55,29 @@ func runCLITestInDir(t *testing.T, dir string, args []string, input string) (str
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
+}
+
+type synchronizedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (sb *synchronizedBuffer) Write(data []byte) (int, error) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.b.Write(data)
+}
+
+func (sb *synchronizedBuffer) String() string {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.b.String()
+}
+
+func (sb *synchronizedBuffer) Len() int {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.b.Len()
 }
 
 type testQueryHistoryEntry struct {
@@ -509,6 +536,202 @@ func TestCLIMultiFileJoinWithInlineTableNames(t *testing.T) {
 	}
 	if rows[0]["name"] != "Alice" || rows[0]["total"] != 10.0 || rows[1]["name"] != "Bob" || rows[1]["total"] != 25.0 {
 		t.Fatalf("unexpected rows: %#v", rows)
+	}
+}
+
+func TestCLIWatchOnce(t *testing.T) {
+	users := `id,name
+1,Alice
+2,Bob
+3,Carol
+`
+	orders := `user_id,total
+1,10
+2,25
+3,30
+`
+	tmp := t.TempDir()
+	usersPath := writeTempCSV(t, tmp, "users.csv", users)
+	ordersPath := writeTempCSV(t, tmp, "orders.csv", orders)
+
+	output, _, err := runCLITest(t, []string{
+		"watch",
+		"--once",
+		"--format", "json",
+		"--file", usersPath,
+		"--table", "u",
+		"--file", "orders=" + ordersPath,
+		"--interval", "500ms",
+		"SELECT u.name, orders.total FROM u JOIN orders ON u.id = orders.user_id ORDER BY u.name",
+	}, "")
+	if err != nil {
+		t.Fatalf("watch once failed: %v", err)
+	}
+
+	rows, err := parseJSONRows(output)
+	if err != nil {
+		t.Fatalf("decode json output: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rows))
+	}
+	if rows[0]["name"] != "Alice" || rows[0]["total"] != 10.0 {
+		t.Fatalf("unexpected first row: %#v", rows[0])
+	}
+}
+
+func TestCLIWatchRequiresFileSource(t *testing.T) {
+	_, stderr, err := runCLITest(t, []string{"watch", "--once", "SELECT count(*) AS count FROM stdin"}, "")
+	if err == nil {
+		t.Fatal("expected failure when watch has no --file")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "watch mode requires --file") {
+		t.Fatalf("expected watch file source error, got: %s", stderr)
+	}
+}
+
+func TestCLIWatchIntervalValidation(t *testing.T) {
+	tmp := t.TempDir()
+	filePath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+`)
+
+	_, stderr, err := runCLITest(t, []string{
+		"watch",
+		"--once",
+		"--interval", "0s",
+		"--file", filePath,
+		"SELECT * FROM users",
+	}, "")
+	if err == nil {
+		t.Fatal("expected failure for non-positive interval")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "interval must be > 0") {
+		t.Fatalf("expected interval validation error, got: %s", stderr)
+	}
+
+	_, stderr, err = runCLITest(t, []string{
+		"watch",
+		"--once",
+		"--interval", "bogus",
+		"--file", filePath,
+		"SELECT * FROM users",
+	}, "")
+	if err == nil {
+		t.Fatal("expected failure for invalid interval duration")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "invalid --interval value") {
+		t.Fatalf("expected parse error, got: %s", stderr)
+	}
+}
+
+func TestCLIWatchRerunsOnChange(t *testing.T) {
+	tmp := t.TempDir()
+	filePath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+	query := "SELECT count(*) AS count FROM users"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, cliBinary, "watch", "--file", filePath, "--interval", "80ms", "--format", "json", query)
+	cmd.Dir = tmp
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("create stderr pipe: %v", err)
+	}
+
+	var stdoutBuf, stderrBuf synchronizedBuffer
+	go func() {
+		_, _ = io.Copy(&stdoutBuf, stdoutPipe)
+	}()
+	go func() {
+		_, _ = io.Copy(&stderrBuf, stderrPipe)
+	}()
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start watch command: %v", err)
+	}
+
+	waitForOutput := func(contains string, timeout time.Duration) bool {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if strings.Contains(stdoutBuf.String(), contains) {
+				return true
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return false
+	}
+
+	if !waitForOutput(`"count": 2`, 300*time.Millisecond) {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("expected initial watch run output, got: %s", stdoutBuf.String())
+	}
+
+	writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+3,Carol
+`)
+
+	if !waitForOutput("---- watch update ----", 500*time.Millisecond) {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("expected watch update separator, got: %s", stdoutBuf.String())
+	}
+	if !waitForOutput(`"count": 3`, 500*time.Millisecond) {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("expected updated watch run output, got: %s", stdoutBuf.String())
+	}
+
+	cancel()
+	_ = cmd.Wait()
+
+	output := stdoutBuf.String()
+	if !strings.Contains(output, `"count": 2`) {
+		t.Fatalf("missing initial result, got: %s", output)
+	}
+	if !strings.Contains(output, watchSeparator) {
+		t.Fatalf("missing watch separator, got: %s", output)
+	}
+	if !strings.Contains(output, `"count": 3`) {
+		t.Fatalf("missing updated result, got: %s", output)
+	}
+
+	if stderrBuf.Len() != 0 {
+		t.Fatalf("unexpected stderr: %s", stderrBuf.String())
+	}
+}
+
+func TestCLIWatchNoPersistenceFiles(t *testing.T) {
+	tmp := t.TempDir()
+	filePath := writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+2,Bob
+`)
+
+	_, _, err := runCLITestInDir(t, tmp, []string{"watch", "--once", "--file", filePath, "SELECT count(*) AS count FROM users"}, "")
+	if err != nil {
+		t.Fatalf("watch once failed: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql")); err == nil {
+		t.Fatalf("expected watch mode to avoid creating .csvql")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql stat error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, ".csvql_history")); err == nil {
+		t.Fatalf("expected watch mode to avoid creating .csvql_history")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("unexpected .csvql_history stat error: %v", err)
 	}
 }
 
