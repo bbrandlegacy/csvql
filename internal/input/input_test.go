@@ -15,9 +15,11 @@ func TestDetectDelimiter(t *testing.T) {
 	}
 
 	assertDelimiter(t, "name,age\nalice,30\n", ',')
-	assertDelimiter(t, "name\tage\n1\t2\n", '\t')
+	assertDelimiter(t, "name	age\n1	2\n", '	')
 	assertDelimiter(t, "name|age\nalice|30\n", '|')
 	assertDelimiter(t, "name;age\nalice;30\n", ';')
+	assertDelimiter(t, "name	age\n", '	')
+	assertDelimiter(t, "name|age\n", '|')
 
 	t.Run("semicolon with quoted commas", func(t *testing.T) {
 		data := `name;comment;age
@@ -77,5 +79,26 @@ func TestTypeInferenceAndValueCoercion(t *testing.T) {
 	}
 	if table.Rows[1][3] != "2024-01-02" {
 		t.Fatalf("unexpected timestamp value: %#v", table.Rows[1][3])
+	}
+}
+
+func TestParseReaderAllowsHeaderOnlyInput(t *testing.T) {
+	table, err := ParseReader(strings.NewReader("id,name,active\n"), ParseOptions{Name: "empty"})
+	if err != nil {
+		t.Fatalf("parse header-only input: %v", err)
+	}
+	if table.Name != "empty" {
+		t.Fatalf("unexpected table name: %q", table.Name)
+	}
+	if len(table.Columns) != 3 {
+		t.Fatalf("expected 3 columns, got %d", len(table.Columns))
+	}
+	for _, column := range table.Columns {
+		if column.Type != TypeText {
+			t.Fatalf("expected header-only columns to default to TEXT, got %+v", table.Columns)
+		}
+	}
+	if len(table.Rows) != 0 {
+		t.Fatalf("expected zero rows, got %d", len(table.Rows))
 	}
 }

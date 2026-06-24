@@ -12,7 +12,7 @@
   <a href="https://github.com/bbrandlegacy/csvql/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bbrandlegacy/csvql/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Go" src="https://img.shields.io/badge/Go-1.22+-00ADD8?logo=go&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.1.0-blue">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.1.1-blue">
 </p>
 
 `csvql` is a small Go CLI for people who already know the question they want to ask, but do not want to import a spreadsheet, open a database client, or write a one-off parser first.
@@ -52,13 +52,21 @@ csvql \
 ### Latest tagged release
 
 ```bash
-go install github.com/bbrandlegacy/csvql/cmd/csvql@v0.1.0
+go install github.com/bbrandlegacy/csvql/cmd/csvql@v0.1.1
 ```
 
 ### Development build from main
 
 ```bash
 go install github.com/bbrandlegacy/csvql/cmd/csvql@main
+```
+
+### Download a binary
+
+Prebuilt Linux, macOS, and Windows binaries are attached to each GitHub release. Download the asset for your platform from the [latest release](https://github.com/bbrandlegacy/csvql/releases/latest), then verify it with `SHA256SUMS.txt`.
+
+```bash
+sha256sum -c SHA256SUMS.txt
 ```
 
 ### Build locally
@@ -70,7 +78,7 @@ go build -o csvql ./cmd/csvql
 ./csvql --version
 ```
 
-After v0.1.0, install the latest tagged release with:
+After v0.1.1, install the latest tagged release with:
 
 ```bash
 go install github.com/bbrandlegacy/csvql/cmd/csvql@latest
@@ -205,7 +213,7 @@ columns:
 sample_rows:
   - [1,"Alice","Boston"]
   - [2,"Bob","Denver"]
-  - [3,"Carol","Boulder"]
+  - [3,"Carol","Boston"]
 ```
 
 ## Saved queries and history
@@ -222,8 +230,8 @@ csvql run active-users --file users=users.csv --format json
 Local artifacts:
 
 - `.csvql` stores saved query definitions as JSON in the current directory.
-- `.csvql_history` stores successful ad-hoc query metadata as JSONL.
-- History records query metadata, not row values or sample data.
+- `.csvql_history` stores successful ad-hoc query metadata as private JSONL (`0600`).
+- History records the SQL text, selected output format, table names, and timestamp; it never records row values or sample data.
 - Use `--no-history` when you do not want an ad-hoc query recorded.
 
 ## Interactive TUI mode
@@ -355,7 +363,7 @@ git diff --check
 
 Not yet in scope:
 
-- Package manager releases.
+- Package manager formulas beyond `go install`.
 - Long-running database servers.
 - Cloud storage connectors.
 - DuckDB-specific extensions.

@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	version           = "0.1.0"
+	version           = "0.1.1"
 	savedQueriesFile  = ".csvql"
 	historyFile       = ".csvql_history"
 	watchSeparator    = "---- watch update ----"
@@ -119,7 +119,28 @@ func main() {
 	}
 }
 
+func wantsHelp(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "help" {
+		return true
+	}
+	for _, arg := range args {
+		switch arg {
+		case "-h", "--help", "help":
+			return true
+		}
+	}
+	return false
+}
+
 func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if wantsHelp(args) {
+		fmt.Fprintln(stdout, usage())
+		return nil
+	}
+
 	ctx := context.Background()
 	flagSet := flag.NewFlagSet("csvql", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
@@ -379,6 +400,9 @@ func runMCP(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		response := processMCPLine(ctx, line)
+		if response == "" {
+			continue
+		}
 		if _, err := fmt.Fprintln(stdout, response); err != nil {
 			return err
 		}
@@ -405,6 +429,8 @@ func processMCPLine(ctx context.Context, raw string) string {
 	}
 	if len(request.ID) > 0 {
 		requestID = request.ID
+	} else if strings.HasPrefix(request.Method, "notifications/") {
+		return ""
 	}
 
 	switch request.Method {
@@ -487,7 +513,11 @@ func buildMCPToolList() []mcpToolDescription {
 					"path":   map[string]any{"type": "string"},
 					"table":  map[string]any{"type": "string"},
 					"sample": map[string]any{"type": "integer", "minimum": 0},
-					"format": map[string]any{"type": "string", "enum": []string{"table", "json", "csv", "tsv", "markdown"}},
+					"format": map[string]any{"type": "string", "enum": []string{"table", "json"}},
+				},
+				"anyOf": []map[string]any{
+					{"required": []string{"path"}},
+					{"required": []string{"files"}},
 				},
 				"additionalProperties": false,
 			},
@@ -507,6 +537,10 @@ func buildMCPToolList() []mcpToolDescription {
 					"sql":    map[string]any{"type": "string"},
 					"query":  map[string]any{"type": "string"},
 					"format": map[string]any{"type": "string", "enum": []string{"table", "csv", "tsv", "json", "markdown"}},
+				},
+				"allOf": []map[string]any{
+					{"anyOf": []map[string]any{{"required": []string{"path"}}, {"required": []string{"files"}}}},
+					{"anyOf": []map[string]any{{"required": []string{"sql"}}, {"required": []string{"query"}}}},
 				},
 				"additionalProperties": false,
 			},
@@ -1484,7 +1518,7 @@ func appendQueryHistory(sql, format string, sources []registeredSource) error {
 	}
 	payload = append(payload, '\n')
 
-	f, err := os.OpenFile(historyFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(historyFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to open %s: %w", historyFile, err)
 	}
@@ -1843,7 +1877,7 @@ func usage() string {
   csvql save NAME "SQL_QUERY"
   csvql list
   csvql show NAME
-  csvql run NAME [--file path] [--file table=path] [--table name]...
+  csvql run NAME [--file path] [--file table=path] [--table name]... [--format table|csv|json|tsv|markdown]
   csvql schema [--file path] [--file table=path] [--table name]...
   csvql mcp
   csvql tui [--dir DIR]

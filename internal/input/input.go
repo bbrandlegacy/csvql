@@ -69,8 +69,8 @@ func ParseReader(reader io.Reader, opts ParseOptions) (*Table, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(records) < 2 {
-		return nil, fmt.Errorf("input must include header row and at least one data row")
+	if len(records) == 0 {
+		return nil, fmt.Errorf("input must include a header row")
 	}
 
 	headers := NormalizeHeaders(records[0])
@@ -135,13 +135,16 @@ func DetectDelimiter(data []byte) byte {
 
 func scoreDelimiter(data []byte, delimiter byte) int {
 	records, err := readAll(data, delimiter)
-	if err != nil || len(records) < 2 {
+	if err != nil || len(records) == 0 {
 		return -1
 	}
 
 	headerCount := len(records[0])
 	if headerCount <= 1 {
 		return -1
+	}
+	if len(records) == 1 {
+		return headerCount * 1_000_000
 	}
 
 	consistentRows := 0

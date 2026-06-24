@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const testVersion = "0.1.0"
+const testVersion = "0.1.1"
 
 var cliBinary string
 
@@ -479,6 +479,37 @@ func TestCLIMCPInitializeAndToolsList(t *testing.T) {
 	if len(tools.Tools) != 2 {
 		t.Fatalf("expected 2 tools, got %d", len(tools.Tools))
 	}
+	if strings.Contains(output, `"enum":["table","json","csv"`) {
+		t.Fatalf("schema tool advertised unsupported csv format: %s", output)
+	}
+}
+
+func TestCLIMCPIgnoresInitializedNotification(t *testing.T) {
+	tmp := t.TempDir()
+	_ = writeTempCSV(t, tmp, "users.csv", `id,name
+1,Alice
+`)
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+	}, "\n")
+
+	output, stderr, err := runCLITestInDir(t, tmp, []string{"mcp"}, input)
+	if err != nil {
+		t.Fatalf("mcp command failed: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("expected no stderr, got: %q", stderr)
+	}
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected notification to produce no response and 2 total responses, got %d: %q", len(lines), output)
+	}
+	if parseMCPResponse(t, lines[0]).Error != nil || parseMCPResponse(t, lines[1]).Error != nil {
+		t.Fatalf("expected successful initialize/tools responses: %q", output)
+	}
 }
 
 func TestCLIMCPToolSchemaNoSamplesByDefault(t *testing.T) {
@@ -701,6 +732,23 @@ func TestCLIFlagVersion(t *testing.T) {
 	}
 }
 
+func TestCLIHelpExitsSuccessfully(t *testing.T) {
+	for _, args := range [][]string{{"help"}, {"--help"}, {"-h"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			output, stderr, err := runCLITest(t, args, "")
+			if err != nil {
+				t.Fatalf("help command failed: %v stderr=%q", err, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("expected help on stdout only, got stderr=%q", stderr)
+			}
+			if !strings.Contains(output, "Usage:") || !strings.Contains(output, "csvql mcp") || !strings.Contains(output, "csvql tui") {
+				t.Fatalf("help output missing expected usage: %q", output)
+			}
+		})
+	}
+}
+
 func TestCLIStoredQueryLifecycle(t *testing.T) {
 	tempDir := t.TempDir()
 	usersPath := writeTempCSV(t, tempDir, "users.csv", `id,name,age
@@ -876,6 +924,13 @@ func TestCLIHistoryFile(t *testing.T) {
 	if entry.SQL != query {
 		t.Fatalf("unexpected history SQL: %q", entry.SQL)
 	}
+	info, err := os.Stat(historyFilePath)
+	if err != nil {
+		t.Fatalf("stat history file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("expected private history permissions 0600, got %o", got)
+	}
 	if entry.Format != "json" {
 		t.Fatalf("unexpected history format: %q", entry.Format)
 	}
@@ -951,6 +1006,38 @@ func TestCLISchemaCommandSingleFile(t *testing.T) {
 	}
 	if !strings.Contains(output, "sample_rows:") {
 		t.Fatalf("missing sample rows section in output: %q", output)
+	}
+}
+
+func TestCLIHeaderOnlyFileSupportsSchemaAndCount(t *testing.T) {
+	tmp := t.TempDir()
+	path := writeTempCSV(t, tmp, "empty.tsv", "id	name	active\n")
+
+	schemaOutput, _, err := runCLITest(t, []string{"schema", "--file", path, "--format", "json"}, "")
+	if err != nil {
+		t.Fatalf("schema header-only file failed: %v", err)
+	}
+	summaries, err := parseSchemaSummaries(schemaOutput)
+	if err != nil {
+		t.Fatalf("decode schema json: %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].RowCount != 0 || summaries[0].Delimiter != "	" {
+		t.Fatalf("unexpected schema summary: %#v", summaries)
+	}
+	if len(summaries[0].Columns) != 3 || summaries[0].Columns[0].Name != "id" {
+		t.Fatalf("unexpected columns: %#v", summaries[0].Columns)
+	}
+
+	queryOutput, _, err := runCLITest(t, []string{"--file", path, "--format", "json", "SELECT count(*) AS n FROM empty"}, "")
+	if err != nil {
+		t.Fatalf("query header-only file failed: %v", err)
+	}
+	rows, err := parseJSONRows(queryOutput)
+	if err != nil {
+		t.Fatalf("decode query json: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["n"] != 0.0 {
+		t.Fatalf("expected count 0, got %#v", rows)
 	}
 }
 
